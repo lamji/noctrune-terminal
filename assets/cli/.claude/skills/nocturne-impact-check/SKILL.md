@@ -1,6 +1,6 @@
 ---
 name: nocturne-impact-check
-description: Prevent regressions when changing code. Before each edit Nocturne adds an impact list of every place that uses the code being changed; keep those working, then run the --diff check and the related tests after the fix.
+description: Trace code affected by an edit. Nocturne lists direct uses before and after direct edits; review them and run behavior tests to catch interactions the reference list cannot see.
 disable-model-invocation: true
 ---
 
@@ -12,12 +12,19 @@ Nocturne skill that runs by itself.
 
 ## Before every edit (automatic)
 
-Nocturne runs an impact check before each file edit, from its hook: nobody
-has to ask for it, and it never blocks the edit. It finds the functions,
+Nocturne runs an impact check before each direct Edit, Write, or apply_patch call, from its hook: nobody
+has to ask for it, and it never blocks the edit. Shell commands that change code are checked afterward,
+because their edits are known only after the command runs. The check finds the functions,
 components, classes, or methods the edit lands in, and every place in the
 repo that calls, imports, or references them. A name that only appears in
 a comment or a string is not counted. The result arrives as context headed
 `Nocturne impact check`.
+
+A reference list does not exercise event order, GTK button lifetime, persistence,
+or other runtime behavior. If no direct test reference is found, add a behavior
+case before changing the path. For Nocturne UI and state changes, run `python3 check.py`
+even when the impact list names no test. Module-level edits now get a report too.
+Generated `dist/` copies and dependency trees are left out of the reference list.
 
 When it arrives:
 

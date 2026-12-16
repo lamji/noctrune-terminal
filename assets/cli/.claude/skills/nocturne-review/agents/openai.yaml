@@ -1,0 +1,6 @@
+interface:
+  display_name: "Nocturne Review"
+  short_description: "Review a GitHub pull request from its URL"
+  default_prompt: "Use $nocturne-review to review this pull request."
+policy:
+  allow_implicit_invocation: false

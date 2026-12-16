@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Nocturne — a native Linux workspace for running coding agents per project."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
+import difflib
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,7 +32,21 @@ gi.require_version('Gtk', '3.0')
 gi.require_version('Vte', '2.91')
 gi.require_version('GdkPixbuf', '2.0')
 gi.require_version('GtkSource', '4')
-from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Gio, GtkSource, Vte, Pango
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Gio, GtkSource, Vte, Pango, PangoCairo
+import cairo
+try:
+    gi.require_version('Poppler', '0.18')
+    from gi.repository import Poppler
+except (ValueError, ImportError):  # poppler-glib is optional: without it, opening a PDF says how to get it.
+    Poppler = None
+
+# Hover tooltips exist only in the sidebar (the user, 2026-12-15: "all hover has tooltip, remove it and retain on the sidebar").
+# Every set_tooltip_text() / set_tooltip_markup() elsewhere is a no-op, so a tooltip written by habit never shows; the sidebar
+# calls sidebar_tip(), which is GTK's own setter.
+sidebar_tip = Gtk.Widget.set_tooltip_text
+Gtk.Widget.set_tooltip_text = lambda widget, text: None
+Gtk.Widget.set_tooltip_markup = lambda widget, markup: None
 
 ASSETS = Path(__file__).resolve().parent / 'assets'
 STORE = Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 'nocturne' / 'workspace.json'
@@ -38,6 +55,23 @@ STORE = Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 
 LOG_PATH = None
 LOG_LOCK = threading.Lock()
 LOG_LIMIT = 2_000_000
+SPEECH_VOICE = 'en_US-lessac-medium'
+SPEECH_PACKAGES = ('piper-tts==1.8.0',)
+
+
+def speech_home():
+    return Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'nocturne/speech'
+
+
+def speech_command():
+    """Return the installed offline neural voice command, if playback is ready."""
+    home = speech_home()
+    python = home / 'venv/bin/python'
+    model = home / 'voices' / f'{SPEECH_VOICE}.onnx'
+    if not (python.is_file() and model.is_file() and model.with_suffix('.onnx.json').is_file()
+            and shutil.which('ffplay')):
+        return None
+    return [str(python), '-m', 'piper', '--model', str(model)]
 
 
 def log(kind, text):
@@ -62,6 +96,7 @@ AGENTS = {
     'nocturne': {'label': 'Nocturne Agent', 'command': 'nocturne-agent', 'style': 'agent-nocturne'},
     'claude': {'label': 'Claude', 'command': 'claude', 'style': 'agent-claude'},
     'codex': {'label': 'Codex', 'command': 'codex', 'style': 'agent-codex'},
+    'gemini': {'label': 'Gemini', 'command': 'gemini', 'style': 'agent-gemini'},
     'shell': {'label': 'Shell', 'command': None, 'style': 'agent-shell'},
 }
 DEFAULT_SESSIONS = ()  # Projects open empty; the user picks an agent from the + menu.
@@ -69,462 +104,709 @@ DEFAULT_SESSIONS = ()  # Projects open empty; the user picks an agent from the +
 SCRATCH = {'name': 'Home', 'path': str(Path.home())}
 SCRATCH_SESSIONS = ('shell',)
 DEFAULT_AGENT = ('nocturne',)  # Highlighted on a project's empty page.
-AGENT_KEYS = {'nocturne': 'N', 'claude': 'L', 'codex': 'X', 'shell': 'T'}
-TAB_GROUPS = (('agents', 'Agents'), ('terminals', 'Terminals'), ('notes', 'Notes'), ('files', 'Explorer'))  # The Agent view's group tabs, in order.
-GROUP_ICONS = {'agents': 'agents', 'terminals': 'terminal', 'notes': 'notes', 'files': 'explorer'}
+AGENT_KEYS = {'nocturne': 'N', 'claude': 'L', 'codex': 'X', 'gemini': 'M', 'shell': 'T'}
+TAB_GROUPS = (('agents', 'Agents'), ('terminals', 'Terminals'), ('notes', 'Notes'), ('api', 'API'), ('files', 'Explorer'))  # The Agent view's group tabs, in order.
+HIDDEN_GROUPS = ('api',)  # No rail button for the API group. Its code and saved files stay.
+GROUP_ICONS = {'agents': 'agents', 'terminals': 'terminal', 'notes': 'notes', 'api': 'api', 'files': 'explorer'}
 CSS = b'''
-.agent-nocturne { color: #e5baff; }
+.agent-nocturne { color: #d4d4d8; }
 * { text-shadow: none; -gtk-icon-shadow: none; }
-window, .main { background: #292b36; color: #dedee8; }
-headerbar { background: #262832; border: none; border-bottom: 1px solid #343642; box-shadow: none; min-height: 44px; padding: 0 8px; }
-headerbar title { font-weight: bold; color: #ece8f4; }
-headerbar subtitle { color: #8e90a2; }
-headerbar button { padding: 6px 12px; }
-.sidebar { background: #30323d; border-right: 1px solid #3e404c; padding: 20px 16px 16px 16px; }
-.brand { font-size: 21px; font-weight: bold; color: #f0eaf5; }
-.muted { color: #9a9cb0; font-size: 12px; }
-.section { color: #8e90a4; font-size: 10px; font-weight: bold; letter-spacing: 2px; }
-.empty-title { font-size: 18px; font-weight: bold; color: #ece8f4; }
-button { background: transparent; background-image: none; color: #d9d9e5; border: none; box-shadow: none; border-radius: 6px; padding: 7px 12px; outline: none; }
-button:hover { background: #42444f; }
-button:active { background: #4c4e5a; }
-button.accent { background: #d18fb9; color: #1f1c27; font-weight: bold; }
-button.accent:hover { background: #df9fc8; }
-button.outline { border: 1px solid #4a4c58; }
+window, .main { background: #09090b; color: #e4e4e7; }
+/* Chrome (shadcn/ui, zinc, dark): top bar, icon rail and projects sidebar share the page's #09090b and are split by 1px #27272a borders. */
+headerbar { background: #09090b; border: none; border-bottom: 1px solid #27272a; box-shadow: none; min-height: 60px; padding: 0 14px 0 15px; }
+headerbar title { font-weight: 600; color: #fafafa; }
+headerbar subtitle { color: #a1a1aa; }
+headerbar button { padding: 6px 12px; color: #e4e4e7; }
+headerbar button:hover, headerbar button.titlebutton:hover { background: #18181b; }
+.rail { background: #09090b; border-right: 1px solid #27272a; padding: 1px 6px 12px 6px; }
+.rail button.rail-item { padding: 2px 0; margin: 0; border-radius: 8px; }
+.rail button.rail-item:hover, .rail button.rail-item:checked, .rail button.rail-item:active { background: transparent; }
+.rail .rail-icon { min-width: 38px; min-height: 36px; border-radius: 10px; margin: 7px 8px 0 8px; }
+.rail button.rail-item:hover .rail-icon { background: #18181b; }
+.rail button.rail-item:checked .rail-icon, .rail button.rail-item:active .rail-icon { background: #27272a; }
+.rail label.tool-count { background: #27272a; color: #fafafa; border-radius: 9px; padding: 0 5px; font-size: 10px; font-weight: 600; }
+.rail button.rail-item:checked label.tool-count { background: #3f3f46; }
+.rail label.tool-count.attention, .rail button.rail-item:checked label.tool-count.attention { background: #fafafa; color: #18181c; }
+.rail separator { background: #27272a; min-height: 1px; margin: 6px 12px; }
+.sidebar { background: #0c0c0e; border-right: 1px solid #27272a; padding: 0; }
+.sidebar entry.sidebar-find { margin: 12px; padding: 0 12px; min-height: 30px; background: #09090b; border: 1px solid #27272a; color: #fafafa; }
+.sidebar entry.sidebar-find:focus { border-color: #fafafa; }
+.sidebar list row { padding: 0; margin: 0; border-radius: 0; }
+.sidebar list row:hover, .sidebar list row:selected { background: transparent; }
+.sidebar .project-line { padding: 4px 10px; margin: 1px 8px; min-height: 24px; border-radius: 8px; }
+.sidebar list row:hover .project-line { background: #18181b; }
+.sidebar list row:selected .project-line { background: #27272a; }
+.sidebar list row.has-current .project-line { background: transparent; }
+.sidebar list row.has-current:hover .project-line { background: #18181b; }
+.sidebar list row label.project-name { color: #d4d4d8; }
+.sidebar list row:selected label.project-name { color: #fafafa; font-weight: 600; }
+.sidebar list row label.project-name.missing { color: #ef8195; }
+.sidebar .badge { background: #27272a; color: #fafafa; min-width: 1.85em; min-height: 1.85em; padding: 0; border-radius: 99px; }
+.sidebar .badge.live { background: #fafafa; color: #18181c; }
+.sidebar button.sidebar-session { padding: 4px 10px 4px 34px; margin: 1px 8px; min-height: 24px; border-radius: 8px; }
+.sidebar button.sidebar-session:hover { background: #18181b; }
+.sidebar button.sidebar-session.current { background: #27272a; }
+.sidebar button.sidebar-session label.session-name { color: #d4d4d8; }
+.sidebar button.sidebar-session.current label.session-name { color: #fafafa; font-weight: 600; }
+.sidebar button.sidebar-session label.attention { color: #a6d8a0; }
+.sidebar button.sidebar-section { padding: 4px 10px; margin: 16px 8px 4px 8px; }
+.sidebar button.sidebar-section:hover { background: #18181b; }
+.sidebar button.sidebar-section label { color: #a1a1aa; font-size: 11px; font-weight: 600; }
+.channel-header { background: #09090b; padding: 0 20px; min-height: 55px; border-bottom: 1px solid #27272a; }
+.channel-header label.header-name { color: #fafafa; font-weight: 600; font-size: 16px; letter-spacing: -0.2px; }
+.channel-header label.header-path { color: #a1a1aa; font-family: monospace; font-size: 11px; background: #0e0e10; border-radius: 99px; padding: 2px 10px; }
+.muted { color: #a1a1aa; font-size: 12px; }
+.section { color: #a1a1aa; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+.empty-title { font-size: 20px; font-weight: 600; letter-spacing: -0.3px; color: #fafafa; }
+button { background: transparent; background-image: none; color: #d4d4d8; border: none; box-shadow: none; border-radius: 8px; padding: 8px 14px; outline: none; }
+button:hover { background: #27272a; }
+button:active { background: #3f3f46; }
+button.accent { background: #fafafa; color: #18181c; font-weight: 600; }
+button.accent:hover { background: #e4e4e7; }
+button.outline { border: 1px solid #3f3f46; }
 button:disabled, button.accent:disabled { background: transparent; }
-button.accent:disabled { background: #3a3c48; }
-button:disabled label { color: #626476; }
-entry { background: #262832; color: #e3e0ed; border: 1px solid #474956; border-radius: 6px; padding: 7px 10px; box-shadow: none; background-image: none; }
-entry:focus { border-color: #d18fb9; }
+button.accent:disabled { background: #18181b; }
+button:disabled label { color: #52525b; }
+entry { background: #0c0c0e; color: #e4e4e7; border: 1px solid #27272a; border-radius: 8px; padding: 8px 12px; box-shadow: none; background-image: none; }
+entry:focus { border-color: #71717a; box-shadow: 0 0 0 2px rgba(161,161,170,0.22); }
 list, row { background: transparent; }
-list row { padding: 8px 10px; border-radius: 6px; margin-bottom: 2px; color: #dedee8; }
-list row label { color: #dedee8; }
-list row label.muted { color: #9a9cb0; font-family: monospace; font-size: 11px; }
+list row { padding: 8px 10px; border-radius: 8px; margin-bottom: 2px; color: #e4e4e7; }
+list row label { color: #e4e4e7; }
+list row label.muted { color: #a1a1aa; font-family: monospace; font-size: 11px; }
 list row label.missing { color: #ef8195; }
-list row:hover { background: #3a3c48; }
-list row:selected { background: #4a4459; }
-.list-header { color: #8e90a4; font-size: 10px; font-weight: bold; letter-spacing: 2px; padding: 18px 0 6px 0; }
-.badge { background: #42444f; color: #dedee8; border-radius: 9px; padding: 0 7px; font-size: 11px; }
-.badge.live { background: #d18fb9; color: #1f1c27; font-weight: bold; }
+list row:hover { background: #18181b; }
+list row:selected { background: #27272a; }
+.list-header { color: #a1a1aa; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; padding: 18px 0 6px 0; }
+.badge { background: #27272a; color: #e4e4e7; border-radius: 9px; padding: 0 7px; font-size: 11px; }
+.badge.live { background: #fafafa; color: #18181c; font-weight: 600; }
 scrollbar { background: transparent; border: none; }
-scrollbar slider { background: #4d4f5c; border: none; min-width: 6px; border-radius: 6px; }
-scrollbar slider:hover { background: #6a6c7a; }
-notebook { border: none; background: #292b36; }
-notebook > header { background: #262832; border: none; border-bottom: 1px solid #343642; box-shadow: none; padding: 0 6px; }
-notebook > header tab { padding: 4px 4px 4px 14px; margin: 0; border: none; background: transparent; color: #9a9cb0; min-height: 30px; }
-notebook > header tab:hover { color: #dedee8; background: #2e303b; }
-notebook > header tab:checked { background: #292b36; color: #f0eaf5; box-shadow: inset 0 -2px #db8dbc; }
-notebook > header tab button { padding: 0 6px; min-height: 20px; min-width: 20px; color: #8e90a2; }
-notebook > header tab button:hover { color: #f0eaf5; }
+scrollbar slider { background: #3f3f46; border: none; min-width: 6px; border-radius: 8px; }
+scrollbar slider:hover { background: #52525b; }
+notebook { border: none; background: #09090b; }
+notebook > header { background: #0c0c0e; border: none; border-bottom: 1px solid #27272a; box-shadow: none; padding: 0 6px; }
+notebook > header tab { padding: 4px 4px 4px 14px; margin: 0; border: none; background: transparent; color: #a1a1aa; min-height: 30px; }
+notebook > header tab:hover { color: #e4e4e7; background: #18181b; }
+notebook > header tab:checked { background: #09090b; color: #fafafa; box-shadow: inset 0 -2px #fafafa; }
+notebook > header tab button { padding: 0 6px; min-height: 20px; min-width: 20px; color: #a1a1aa; }
+notebook > header tab button:hover { color: #fafafa; }
 notebook > header button.new-session { padding: 0 12px; margin: 4px 2px; font-size: 16px; }
-notebook > header button.new-session label { font-size: 17px; font-weight: bold; }
-notebook > stack { background: #292b36; }
-.tab-strip { background: #262832; border-bottom: 1px solid #343642; padding: 0 4px; }
+notebook > header button.new-session label { font-size: 17px; font-weight: 600; }
+notebook > stack { background: #09090b; }
+.tab-strip { background: #0c0c0e; border-bottom: 1px solid #27272a; padding: 0 4px; }
 .tab-strip scrolledwindow, .tab-strip viewport { background: transparent; border: none; }
 .tab-strip button.new-session { padding: 0 12px; margin: 4px 2px; }
-.tab-strip button.new-session label { font-size: 17px; font-weight: bold; }
-popover.session-menu button.menu-row.current label.tab-name { color: #d18fb9; }
-popover.session-menu button.row-tool { padding: 2px 8px; border-radius: 6px; }
-popover.session-menu button.row-tool label { color: #7c7e92; }
-popover.session-menu button.row-tool:hover { background: #4a4459; }
-popover.session-menu button.row-tool:hover label { color: #f0eaf5; }
-.strip-tab entry.tab-rename { padding: 0 6px; min-height: 22px; margin: 2px 0; border-radius: 5px; background: #262832; border-color: #d18fb9; color: #f0eaf5; }
-popover.session-menu button.menu-row.current label.tab-name { color: #d18fb9; }
-popover.session-menu button.row-close { padding: 2px 8px; border-radius: 6px; }
-popover.session-menu button.row-close label { color: #7c7e92; }
-popover.session-menu button.row-close:hover { background: #4a4459; }
-popover.session-menu button.row-close:hover label { color: #f0eaf5; }
+.tab-strip button.new-session label { font-size: 17px; font-weight: 600; }
+popover.session-menu button.menu-row.current label.tab-name { color: #fafafa; }
+popover.session-menu button.row-tool { padding: 2px 8px; border-radius: 8px; }
+popover.session-menu button.row-tool label { color: #71717a; }
+popover.session-menu button.row-tool:hover { background: #27272a; }
+popover.session-menu button.row-tool:hover label { color: #fafafa; }
+.strip-tab entry.tab-rename { padding: 0 6px; min-height: 22px; margin: 2px 0; border-radius: 5px; background: #0c0c0e; border-color: #fafafa; color: #fafafa; }
+popover.session-menu button.menu-row.current label.tab-name { color: #fafafa; }
+popover.session-menu button.row-close { padding: 2px 8px; border-radius: 8px; }
+popover.session-menu button.row-close label { color: #71717a; }
+popover.session-menu button.row-close:hover { background: #27272a; }
+popover.session-menu button.row-close:hover label { color: #fafafa; }
 .strip-tab { padding: 0 4px 0 12px; min-height: 37px; }
-.strip-tab:hover { background: #2e303b; }
-.strip-tab.active { background: #292b36; box-shadow: inset 0 -2px #db8dbc; }
-.strip-tab .tab-title { color: #9a9cb0; }
-.strip-tab:hover .tab-title { color: #dedee8; }
-.strip-tab.active .tab-title { color: #f0eaf5; }
-.strip-tab button { padding: 0 6px; min-height: 20px; min-width: 20px; color: #8e90a2; }
-.strip-tab button:hover { color: #f0eaf5; }
-.agent-claude { color: #e7a37c; }
-.agent-codex { color: #8fb7ec; }
-.agent-shell { color: #a6d8a0; }
-.term-page { background: #292b36; }
+.strip-tab:hover { background: #18181b; }
+.strip-tab.active { background: #09090b; box-shadow: inset 0 -2px #fafafa; }
+.strip-tab .tab-title { color: #a1a1aa; }
+.strip-tab:hover .tab-title { color: #e4e4e7; }
+.strip-tab.active .tab-title { color: #fafafa; }
+.strip-tab button { padding: 0 6px; min-height: 20px; min-width: 20px; color: #a1a1aa; }
+.strip-tab button:hover { color: #fafafa; }
+.agent-claude { color: #fafafa; }
+.agent-codex { color: #a1a1aa; }
+.agent-gemini { color: #a1a1aa; }
+.agent-shell { color: #71717a; }
+.term-page { background: #09090b; }
 /* Terminal view: browser-style tabs that join the context bar, the context bar itself, find, and keycap hints. */
-.tab-strip.term-strip { background: #262832; padding: 6px 8px 0 8px; }
-.term-strip .strip-tab { padding: 0 6px 0 12px; min-height: 33px; margin-right: 2px; border-radius: 6px 6px 0 0; }
-.term-strip .strip-tab:hover { background: #2e303b; }
-.term-strip .strip-tab.active { background: #292b36; box-shadow: inset 0 2px #db8dbc; }
-.term-strip .strip-tab label.tab-meta { font-family: monospace; font-size: 10px; color: #8e90a2; background: #30323d; border-radius: 9px; padding: 0 7px; margin-left: 2px; }
-.term-strip .strip-tab.active label.tab-meta { background: #343642; }
+.tab-strip.term-strip { background: #09090b; border-bottom: 1px solid #27272a; padding: 0 8px 0 12px; }
+.term-strip .strip-tab { padding: 0 6px 0 10px; min-height: 34px; margin-right: 4px; border-radius: 8px 8px 0 0; }
+.term-strip .strip-tab:hover { background: #18181b; }
+.term-strip .strip-tab.active { background: transparent; box-shadow: inset 0 -2px #fafafa; }
+.term-strip .strip-tab.active .tab-title { font-weight: 600; }
+.term-strip .strip-tab label.tab-meta { font-family: monospace; font-size: 10px; color: #a1a1aa; background: #0e0e10; border-radius: 9px; padding: 0 7px; margin-left: 2px; }
+.term-strip .strip-tab.active label.tab-meta { background: #27272a; }
 .term-strip .strip-tab label.tab-meta.running { color: #8dd4d0; }
-.term-strip .strip-tab label.activity { color: #d18fb9; }
-.term-strip .strip-tab button { opacity: 0; }
-.term-strip .strip-tab:hover button, .term-strip .strip-tab.active button { opacity: 1; }
-.term-strip button.new-session { margin: 0 0 6px 6px; padding: 0 10px; border-radius: 6px; }
-.term-strip button.new-session:hover { background: #42444f; }
-.term-context { background: #292b36; border-bottom: 1px solid #343642; padding: 3px 10px 3px 6px; }
-.term-context button.crumb { padding: 2px 8px; border-radius: 6px; }
-.term-context button.crumb:hover { background: #3a3c48; }
-.term-context button.crumb label { color: #8e90a2; font-family: monospace; font-size: 11px; }
-.term-context .ctx-chip { background: #30323d; border-radius: 9px; padding: 1px 8px; }
+.term-strip .strip-tab label.activity { color: #fafafa; }
+.term-strip button.new-session { margin: 0 0 6px 6px; padding: 0 10px; border-radius: 8px; }
+.term-strip button.new-session:hover { background: #27272a; }
+.term-context { background: #09090b; border-bottom: 1px solid #27272a; padding: 3px 10px 3px 6px; }
+.term-context button.crumb { padding: 2px 8px; border-radius: 8px; }
+.term-context button.crumb:hover { background: #18181b; }
+.term-context button.crumb label { color: #a1a1aa; font-family: monospace; font-size: 11px; }
+.term-context .ctx-chip { background: #0e0e10; border-radius: 9px; padding: 1px 8px; }
 .term-context .ctx-chip label, .term-context label.ctx-chip { font-family: monospace; font-size: 10px; }
-.term-context .chip-branch label { color: #d18fb9; }
+.term-context .chip-branch label { color: #fafafa; }
 .term-context label.chip-run { color: #8dd4d0; }
-.term-context label.ctx-size { color: #7c7e92; font-family: monospace; font-size: 11px; margin-right: 6px; }
-.term-context button.ctx-btn { padding: 2px 9px; border-radius: 6px; }
-.term-context button.ctx-btn label { color: #8e90a2; font-size: 11px; }
-.term-context button.ctx-btn:hover { background: #42444f; }
-.term-context button.ctx-btn:hover label { color: #f0eaf5; }
-.term-find label.find-status { color: #7c7e92; font-family: monospace; font-size: 11px; }
+.term-context label.ctx-size { color: #71717a; font-family: monospace; font-size: 11px; margin-right: 6px; }
+.term-context button.ctx-btn { padding: 2px 9px; border-radius: 8px; }
+.term-context button.ctx-btn label { color: #a1a1aa; font-size: 11px; }
+.term-context button.ctx-btn:hover { background: #27272a; }
+.term-context button.ctx-btn:hover label { color: #fafafa; }
+.term-find label.find-status { color: #71717a; font-family: monospace; font-size: 11px; }
 .term-find label.find-status.del { color: #ef8195; }
-.term-find button.chip:checked { background: #4a4459; }
-.term-find button.chip:checked label { color: #d18fb9; }
-.status label.kbd { background: #30323d; border: 1px solid #464857; border-radius: 6px; padding: 0 5px; color: #dedee8; font-family: monospace; font-size: 10px; }
-.status label.kbd-label { color: #8e90a2; }
-.term-empty label.kbd { background: #30323d; border: 1px solid #464857; border-radius: 6px; padding: 1px 6px; color: #dedee8; font-family: monospace; font-size: 11px; }
-.git-flow { color: #e7ca8b; }
-.git-kraken { color: #8dd4d0; }
-popover.background { background: #30323d; color: #dedee8; border: 1px solid #464857; border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45); padding: 6px; }
-popover.session-menu button.menu-row { padding: 7px 10px; border-radius: 6px; min-width: 250px; }
-popover.session-menu button.menu-row:hover { background: #4a4459; }
-popover.session-menu button.menu-row:hover label { color: #f0eaf5; }
-popover.session-menu button.menu-row:disabled label { color: #626476; }
+.term-find button.chip:checked { background: #27272a; }
+.term-find button.chip:checked label { color: #fafafa; }
+.status label.kbd { background: #0e0e10; border: 1px solid #27272a; border-radius: 8px; padding: 0 5px; color: #e4e4e7; font-family: monospace; font-size: 10px; }
+.status label.kbd-label { color: #a1a1aa; }
+.status button.memory-button { padding: 0 8px; border-radius: 8px; min-height: 0; margin: -3px 0; }
+.status button.memory-button label { color: #a1a1aa; font-family: monospace; font-size: 11px; }
+.status button.memory-button:hover { background: #27272a; }
+.status button.memory-button:hover label { color: #fafafa; }
+.status button.memory-button.warn label { color: #e7ca8b; }
+.status button.memory-button.del label { color: #ef8195; }
+popover.memory-report { padding: 10px 6px; }
+popover.memory-report label.memory-total { color: #fafafa; font-size: 15px; font-weight: 600; }
+popover.memory-report label.memory-name { color: #e4e4e7; }
+popover.memory-report label.memory-size { color: #e4e4e7; font-family: monospace; font-size: 11px; }
+popover.memory-report .memory-row { padding: 5px 10px; border-radius: 8px; }
+popover.memory-report .memory-row:hover { background: #18181b; }
+popover.memory-report button.outline { padding: 1px 10px; border-radius: 8px; min-height: 0; }
+popover.memory-report button.outline:hover { background: #27272a; }
+popover.memory-report button.outline label { color: #e4e4e7; font-size: 11px; }
+progressbar.memory-usage trough { min-height: 5px; background: #0c0c0e; border-radius: 4px; border: none; }
+progressbar.memory-usage progress { min-height: 5px; background: #fafafa; border-radius: 4px; border: none; }
+progressbar.memory-usage.warn progress { background: #e7ca8b; }
+progressbar.memory-usage.del progress { background: #ef8195; }
+.term-empty label.kbd { background: #0e0e10; border: 1px solid #27272a; border-radius: 8px; padding: 1px 6px; color: #e4e4e7; font-family: monospace; font-size: 11px; }
+.git-flow { color: #d4d4d8; }
+.git-kraken { color: #a1a1aa; }
+popover.background { background: #09090b; color: #e4e4e7; border: 1px solid #27272a; border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14); padding: 6px; }
+popover.session-menu button.menu-row { padding: 8px 10px; border-radius: 8px; min-width: 250px; }
+popover.session-menu button.menu-row:hover { background: #27272a; }
+popover.session-menu button.menu-row:hover label { color: #fafafa; }
+popover.session-menu button.menu-row:disabled label { color: #52525b; }
 headerbar button.header-tool { padding: 6px 9px; margin: 6px 0; }
-headerbar button.header-tool:checked { background: #4a4459; }
-headerbar button.header-tool:checked:hover { background: #544d63; }
-headerbar box.view-switch { background: #30323d; border: 1px solid #3e404c; border-radius: 8px; padding: 2px; margin: 7px 0; }
-headerbar box.view-switch button { padding: 3px 12px; margin: 0; border-radius: 6px; min-height: 0; }
-headerbar box.view-switch button label { color: #8e90a2; font-weight: bold; font-size: 12px; }
-headerbar box.view-switch button image { opacity: 0.55; }
-headerbar box.view-switch button:hover { background: #3a3c48; }
-headerbar box.view-switch button:hover label { color: #dedee8; }
-headerbar box.view-switch button.current { background: #4a4459; }
-headerbar box.view-switch button.current label { color: #f0eaf5; }
-headerbar box.view-switch button.current image { opacity: 1; }
-headerbar label.tool-count { color: #9a9cb0; font-size: 10px; font-weight: bold; }
-headerbar button.header-tool:checked label.tool-count { color: #f0eaf5; }
-headerbar label.header-name { color: #ece8f4; font-weight: bold; font-size: 13px; }
-headerbar label.header-path { color: #8e90a2; font-family: monospace; font-size: 11px; background: #30323d; border-radius: 9px; padding: 1px 9px; }
-headerbar button.titlebutton { padding: 4px; margin: 8px 0 8px 6px; border-radius: 6px; min-height: 0; min-width: 0; }
-headerbar button.titlebutton:hover { background: #42444f; }
+headerbar label.app-name { color: #fafafa; font-size: 15px; font-weight: 600; letter-spacing: -0.2px; }
+headerbar label.app-status { color: #a1a1aa; font-size: 12px; }
+headerbar label.app-status.live { color: #a6d8a0; }
+headerbar button.round { background: #09090b; border: 1px solid #27272a; border-radius: 18px; min-width: 36px; min-height: 36px; padding: 0; margin: 12px 0 12px 8px; }
+headerbar button.round:hover { background: #18181b; }
+headerbar button.round:checked { background: #27272a; }
+headerbar button.pill { background: #fafafa; border: none; border-radius: 18px; min-height: 36px; padding: 0 20px; margin: 12px 0 12px 12px; }
+headerbar button.pill:hover { background: #e4e4e7; }
+headerbar button.pill label { color: #18181c; font-weight: 600; }
+headerbar button.titlebutton { padding: 4px; margin: 8px 0 8px 6px; border-radius: 8px; min-height: 0; min-width: 0; }
+headerbar button.titlebutton:hover { background: #18181b; }
+headerbar .view-switch { background: #18181b; border-radius: 18px; padding: 3px; margin: 12px 0 12px 12px; }
+headerbar .view-switch button { background: transparent; border: none; border-radius: 15px; min-height: 30px; padding: 0 14px; margin: 0; }
+headerbar .view-switch button:hover { background: #27272a; }
+headerbar .view-switch button label { color: #a1a1aa; font-weight: 600; }
+headerbar .view-switch button image { opacity: 0.55; }
+headerbar .view-switch button:checked { background: #09090b; box-shadow: 0 1px 2px rgba(0,0,0,0.12), 0 0 0 1px #27272a; }
+headerbar .view-switch button:checked label { color: #fafafa; }
+headerbar .view-switch button:checked image { opacity: 1; }
+.chat-view, .chat-view viewport { background: #09090b; }
+.chat-view .chat-user { background: #18181b; color: #e4e4e7; border-radius: 18px 18px 6px 18px; padding: 10px 16px; }
+.chat-view .chat-user.pending { color: #a1a1aa; }
+.chat-view .chat-answer { padding-right: 34px; }
+.chat-view .chat-code { background: #0c0c0e; border: 1px solid #27272a; border-radius: 10px; padding: 10px 14px; }
+.chat-view button.chat-more { background: transparent; border: none; padding: 2px 0; }
+.chat-view button.chat-more label { color: #a1a1aa; font-size: 12px; font-weight: 600; }
+.chat-view button.chat-more:hover label { color: #e4e4e7; }
+.chat-view .chat-code-lang { color: #71717a; font-family: monospace; font-size: 11px; }
+.chat-view .chat-code-text { color: #e4e4e7; font-family: monospace; font-size: 12px; }
+.chat-view .chat-table { background: #27272a; border-radius: 8px; padding: 1px; }
+.chat-view .chat-cell { background: #09090b; padding: 6px 10px; }
+.chat-view .chat-head { background: #0e0e10; padding: 6px 10px; }
+.chat-view .chat-head label { color: #fafafa; font-weight: 600; }
+.chat-view .chat-meta { color: #71717a; font-size: 11px; padding-top: 1px; }
+.chat-view button.chat-copy { background: transparent; border: none; border-radius: 8px; padding: 3px 6px; opacity: 0; }
+.chat-view button.chat-copy.shown { opacity: 1; }
+.chat-view button.chat-copy:hover { background: #18181b; }
+.chat-view button.chat-steps { background: transparent; border: none; border-radius: 8px; padding: 4px 8px; margin-left: -8px; }
+.chat-view button.chat-steps:hover { background: #18181b; }
+.chat-view button.chat-steps label { color: #a1a1aa; font-size: 13px; }
+.chat-view .chat-steps-body { background: #09090b; border: 1px solid #27272a; border-radius: 12px; }
+.chat-view .chat-step-item:not(:first-child) { border-top: 1px solid #27272a; }
+.chat-view button.chat-step-head { background: transparent; border: none; border-radius: 0; padding: 9px 12px; }
+.chat-view button.chat-step-head label { color: #a1a1aa; font-size: 13px; }
+.chat-view button.chat-step-head:hover label { color: #e4e4e7; }
+.chat-view .chat-step-cmd { background: #282a36; color: #e4e4e7; border-radius: 8px; padding: 10px 12px; margin: 0 12px 10px 12px; font-family: monospace; font-size: 12px; }
+.chat-view .chat-step-out { color: #a1a1aa; font-family: monospace; font-size: 12px; margin: 0 12px 12px 12px; }
+.chat-view .chat-step-out.del { color: #ef8195; }
+.chat-view .chat-status { color: #71717a; font-size: 12px; }
+.chat-view .chat-status.working { color: #a1a1aa; }
+.chat-view .chat-status-row spinner { color: #71717a; }
+.chat-view .chat-modal { background: #09090b; border: 1px solid #27272a; border-radius: 12px; }
+.chat-view .chat-modal-head { padding: 12px 14px 6px 14px; }
+.chat-view .chat-modal-foot { padding: 6px 14px 12px 14px; }
+.chat-view .chat-ask { padding: 0 14px 6px 14px; }
+.chat-view .chat-attach { background: #0c0c0e; border: 1px solid #27272a; border-radius: 8px; padding: 3px 4px 3px 8px; }
+.chat-view .chat-attach label { color: #a1a1aa; font-size: 12px; }
+.chat-view button.chat-attach-x { background: transparent; border: none; padding: 2px; min-width: 0; min-height: 0; border-radius: 6px; }
+.chat-view button.chat-attach-x:hover { background: #27272a; }
+.chat-view .chat-pill { background: #18181b; border-radius: 99px; padding: 2px 10px; }
+.chat-view .chat-pill label { color: #a1a1aa; font-size: 11px; }
+.chat-view .chat-pill.done label { color: #e4e4e7; }
+.chat-view button.chat-option { background: #09090b; border: 1px solid #27272a; border-radius: 8px; padding: 5px 10px; }
+.chat-view button.chat-option:hover { background: #18181b; border-color: #3f3f46; }
+.chat-view .chat-check { border: 1px solid #3f3f46; border-radius: 5px; min-width: 16px; min-height: 16px; }
+.chat-view .chat-check.on { background: #fafafa; border-color: #fafafa; }
+.chat-view .chat-key { background: #18181b; border-radius: 6px; padding: 1px 7px; color: #71717a; font-family: monospace; font-size: 11px; }
+.chat-view .chat-ask-title { color: #fafafa; font-weight: 600; }
+.chat-view .chat-ask-detail { color: #a1a1aa; font-family: monospace; font-size: 11px; }
+.chat-view .chat-composer { background: #09090b; border: 1px solid #27272a; border-radius: 16px; padding: 10px 10px 8px 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.05), 0 8px 24px -12px rgba(0,0,0,0.12); }
+.chat-view .chat-composer.focused { border-color: #71717a; box-shadow: 0 0 0 2px rgba(161,161,170,0.22); }
+.chat-view textview.chat-input, .chat-view textview.chat-input text { background: transparent; color: #e4e4e7; }
+.chat-view .chat-hint { color: #71717a; }
+.chat-view button.chat-tool { background: transparent; border: none; border-radius: 8px; padding: 3px 8px; }
+.chat-view button.chat-tool:hover { background: #18181b; }
+.chat-view button.chat-tool label { color: #a1a1aa; font-size: 12px; }
+.chat-view .chat-changes { background: #0c0c0e; border: 1px solid #27272a; border-radius: 10px; padding: 2px 6px; }
+.chat-view .chat-changes button { background: transparent; border: none; border-radius: 8px; padding: 4px 6px; }
+.chat-view .chat-changes button:hover { background: #18181b; }
+.chat-view .chat-changes label { color: #a1a1aa; font-size: 12px; }
+.chat-view .chat-changes .chat-file { color: #e4e4e7; font-family: monospace; }
+.chat-pop { padding: 6px; }
+.chat-pop button.chat-pop-row { background: transparent; border: none; border-radius: 8px; padding: 6px 10px; }
+.chat-pop button.chat-pop-row:hover { background: #18181b; }
+.chat-pop .chat-pop-name { color: #e4e4e7; }
+.chat-pop .chat-pop-desc { color: #71717a; font-size: 11px; }
+
+.chat-view .chat-tools { color: #71717a; font-size: 11px; }
+.chat-view button.chat-send { background: #fafafa; border-radius: 99px; min-width: 34px; min-height: 34px; padding: 0; }
+.chat-view button.chat-send:hover { background: #e4e4e7; }
+.chat-view button.chat-send:disabled { background: #18181b; }
+.chat-view button.chat-send.stop { background: #09090b; border: 1px solid #3f3f46; }
+.chat-view button.chat-send.stop:hover { background: #18181b; }
+.chat-view button.chat-jump { background: #09090b; border: 1px solid #27272a; border-radius: 99px; padding: 5px 12px; box-shadow: 0 4px 14px -4px rgba(0,0,0,0.18); }
+.chat-view button.chat-jump:hover { background: #18181b; }
+.chat-view button.chat-jump label { color: #a1a1aa; font-size: 12px; }
+.chat-view button.chat-chip { background: #09090b; border: 1px solid #27272a; border-radius: 99px; padding: 6px 14px; }
+.chat-view button.chat-chip:hover { background: #18181b; border-color: #3f3f46; }
+.chat-view button.chat-chip label { color: #a1a1aa; font-size: 12px; }
+.chat-empty-icon { background: #0c0c0e; border: 1px solid #27272a; border-radius: 14px; padding: 12px; }
+.chat-empty-title { font-size: 20px; font-weight: 600; letter-spacing: -0.3px; color: #fafafa; }
 .term-strip button.new-session { margin: 0 0 0 4px; }
-.git-screen, .git-screen > viewport { background: #292b36; }
-.screen-title { font-size: 20px; font-weight: bold; color: #f0eaf5; }
-.card { background: #30323d; border: 1px solid #3e404c; border-radius: 10px; padding: 16px 18px; }
+.git-screen, .git-screen > viewport { background: #09090b; }
+.screen-title { font-size: 22px; font-weight: 600; letter-spacing: -0.4px; color: #fafafa; }
+.card { background: #09090b; border: 1px solid #27272a; border-radius: 14px; padding: 20px 22px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
 .card .section { padding-bottom: 2px; }
-.card entry { background: #262832; }
-.key { color: #8e90a2; }
-.value { color: #dedee8; font-family: monospace; }
-.mono { font-family: monospace; color: #dedee8; }
-.ref { color: #d18fb9; font-family: monospace; }
+.card entry { background: #0c0c0e; }
+.card switch { min-width: 40px; min-height: 22px; padding: 0; border: none; border-radius: 99px; background: #3f3f46; box-shadow: none; }
+.card switch:checked { background: #fafafa; }
+.card switch slider { min-width: 18px; min-height: 18px; margin: 2px; border: none; border-radius: 99px; background: #09090b; box-shadow: none; }
+.card switch image { opacity: 0; }
+.key { color: #a1a1aa; }
+.value { color: #e4e4e7; font-family: monospace; }
+.mono { font-family: monospace; color: #e4e4e7; }
+.ref { color: #fafafa; font-family: monospace; }
 .ok, .add { color: #a6d8a0; }
 .del { color: #ef8195; }
-.change-status { font-family: monospace; font-weight: bold; }
+.change-status { font-family: monospace; font-weight: 600; }
 .card list row { padding: 6px 8px; }
-.diff { border: 1px solid #3e404c; border-radius: 6px; }
-.diff textview, .diff text { background: #262832; color: #dedee8; font-family: monospace; font-size: 11px; }
+.diff { border: 1px solid #27272a; border-radius: 8px; }
+.diff textview, .diff text { background: #0c0c0e; color: #e4e4e7; font-family: monospace; font-size: 11px; }
 .warn { color: #e7ca8b; }
-popover.session-menu separator { background: #3e404c; min-height: 1px; margin: 5px 4px; }
-.menu-header { color: #8e90a4; font-size: 10px; font-weight: bold; letter-spacing: 2px; padding: 6px 10px 4px 10px; }
-.menu-hint { color: #7c7e92; font-family: monospace; font-size: 11px; }
-menu, .menu, .context-menu { background: #30323d; color: #dedee8; border: 1px solid #464857; padding: 6px; }
-menu menuitem, .context-menu menuitem { padding: 6px 14px; border-radius: 6px; min-height: 18px; color: #dedee8; }
-menu menuitem:hover, .context-menu menuitem:hover { background: #4a4459; color: #f0eaf5; }
-menu menuitem:hover label { color: #f0eaf5; }
-menu menuitem:disabled label { color: #626476; }
-menu separator, .context-menu separator { background: #3e404c; min-height: 1px; margin: 5px 4px; }
-.file-tab { color: #cd9cdb; }
-.note-tab { color: #f4dba6; }
-.note { background: #292b36; }
-.note entry.note-title { background: transparent; border: none; box-shadow: none; color: #f0eaf5; font-size: 22px; font-weight: bold; padding: 22px 30px 6px 30px; }
+popover.session-menu separator { background: #27272a; min-height: 1px; margin: 5px 4px; }
+.menu-header { color: #a1a1aa; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; padding: 6px 10px 4px 10px; }
+.menu-hint { color: #71717a; font-family: monospace; font-size: 11px; }
+menu, .menu, .context-menu { background: #09090b; color: #e4e4e7; border: 1px solid #27272a; padding: 6px; }
+menu menuitem, .context-menu menuitem { padding: 6px 14px; border-radius: 8px; min-height: 18px; color: #e4e4e7; }
+menu menuitem:hover, .context-menu menuitem:hover { background: #27272a; color: #fafafa; }
+menu menuitem:hover label { color: #fafafa; }
+menu menuitem:disabled label { color: #52525b; }
+menu separator, .context-menu separator { background: #27272a; min-height: 1px; margin: 5px 4px; }
+.file-tab { color: #d4d4d8; }
+.note-tab { color: #a1a1aa; }
+.api-tab { color: #d4d4d8; }
+.method-get { color: #a6d8a0; }
+.method-post { color: #e7ca8b; }
+.method-put { color: #8fb7ec; }
+.method-patch { color: #cd9cdb; }
+.method-delete { color: #ef8195; }
+.method-other { color: #a1a1aa; }
+.api-page { background: #09090b; }
+.api-page entry.api-name { background: transparent; border: none; box-shadow: none; color: #fafafa; font-size: 18px; font-weight: 600; padding: 16px 20px 2px 20px; }
+.api-page label.api-folder { color: #71717a; font-family: monospace; font-size: 11px; padding: 0 22px; }
+.api-page .api-bar { padding: 10px 20px 8px 20px; }
+.api-page button.api-method-button { background: #0c0c0e; border: 1px solid #27272a; border-right: none; border-radius: 6px 0 0 6px; padding: 7px 12px; min-width: 62px; }
+.api-page button.api-method-button:hover { background: #18181b; }
+.api-page button.api-method-button label { font-family: monospace; font-weight: 600; }
+.api-page entry.api-url { border-radius: 0; font-family: monospace; }
+.api-page button.api-send { border-radius: 0 6px 6px 0; padding: 7px 20px; }
+.api-page .api-tabs button { min-width: 0; border-radius: 8px 8px 0 0; padding: 6px 14px; background: transparent; border: none; box-shadow: none; }
+.api-page .api-tabs button label { color: #a1a1aa; }
+.api-page .api-tabs button:hover { background: #18181b; }
+.api-page .api-tabs button:hover label { color: #fafafa; }
+.api-page .api-tabs button:checked { box-shadow: inset 0 -2px #fafafa; }
+.api-page .api-tabs button:checked label { color: #fafafa; font-weight: 600; }
+.api-page .api-request-tabs { border-bottom: 1px solid #27272a; padding: 0 14px; }
+.api-page .api-response { border-top: 1px solid #27272a; }
+.api-page .api-response-head { padding: 4px 14px 0 20px; border-bottom: 1px solid #27272a; }
+.api-page .api-response-head button.outline { padding: 2px 10px; margin-left: 8px; }
+.api-page label.api-status { font-family: monospace; font-weight: 600; font-size: 11px; border-radius: 9px; padding: 1px 9px; background: #0e0e10; }
+.api-page label.api-meta { color: #a1a1aa; font-family: monospace; font-size: 11px; }
+.api-page label.api-hint { color: #71717a; font-size: 12px; }
+.api-page textview { font-family: monospace; font-size: 12px; }
+.api-page .kv-row entry { padding: 4px 9px; font-family: monospace; }
+.api-page .kv-row button.kv-remove { padding: 2px 9px; }
+.api-page .kv-row button.kv-remove label { color: #71717a; }
+.api-page .kv-row button.kv-remove:hover label { color: #ef8195; }
+.api-page check { background: #0c0c0e; background-image: none; border: 1px solid #27272a; border-radius: 4px; min-width: 14px; min-height: 14px; color: transparent; -gtk-icon-source: none; box-shadow: none; }
+.api-page check:checked { background: #fafafa; border-color: #fafafa; color: #18181c; -gtk-icon-source: -gtk-icontheme("object-select-symbolic"); }
+.api-page .api-chips button.chip { border: 1px solid #3f3f46; border-radius: 9px; padding: 3px 12px; }
+.api-page .api-chips button.chip label { color: #a1a1aa; font-size: 11px; }
+.api-page .api-chips button.chip:hover label { color: #fafafa; }
+.api-page .api-chips button.chip:checked { background: #18181b; border-color: #fafafa; }
+.api-page .api-chips button.chip:checked label { color: #fafafa; }
+.sessions-panel button.api-env { margin: 8px 10px 0 10px; padding: 5px 10px; background: #0e0e10; border: 1px solid #27272a; border-radius: 8px; }
+.sessions-panel button.api-env:hover { background: #18181b; }
+.sessions-panel button.api-env label.session-title { color: #e4e4e7; }
+.note { background: #09090b; }
+.note entry.note-title { background: transparent; border: none; box-shadow: none; color: #fafafa; font-size: 22px; font-weight: 600; padding: 22px 30px 6px 30px; }
 .note textview { font-size: 13px; }
-.note textview text { color: #dedee8; }
-.note .note-meta { color: #7c7e92; font-family: monospace; font-size: 11px; padding: 0 32px 10px 32px; }
-.explorer { background: #262832; border-right: 1px solid #343642; }
-.explorer-head { padding: 0 6px 0 14px; min-height: 38px; border-bottom: 1px solid #343642; }
+.note textview text { color: #e4e4e7; }
+.note .note-meta { color: #71717a; font-family: monospace; font-size: 11px; padding: 0 32px 10px 32px; }
+.explorer { background: #0c0c0e; border-right: 1px solid #27272a; }
+.explorer-head { padding: 0 6px 0 14px; min-height: 38px; border-bottom: 1px solid #27272a; }
 .explorer-head button.explorer-tool { padding: 4px 5px; border-radius: 5px; }
-.sessions-panel entry.session-search { margin: 8px 10px 4px 10px; padding: 4px 9px; min-height: 26px; background: #30323d; border: 1px solid #3e404c; border-radius: 6px; color: #dedee8; }
-.sessions-panel entry.session-search:focus { border-color: #d18fb9; }
-.sessions-panel label.session-section { color: #8e90a4; font-size: 10px; font-weight: bold; letter-spacing: 2px; padding: 12px 14px 4px 14px; }
-.sessions-panel label.session-empty { color: #626476; font-size: 12px; padding: 4px 16px 6px 16px; }
-.sessions-panel button.session-row { padding: 5px 10px 5px 14px; margin: 0 6px; border-radius: 6px; }
-.sessions-panel button.session-row:hover { background: #3a3c48; }
-.sessions-panel button.session-row.current { background: #4a4459; }
-.sessions-panel button.session-row label.session-title { color: #dedee8; }
-.sessions-panel button.session-row.current label.session-title { color: #f0eaf5; }
-.sessions-panel button.session-row label.attention { color: #d18fb9; }
-.explorer treeview.view { background: #262832; color: #dedee8; }
-.explorer treeview.view:selected { background: #4a4459; color: #f0eaf5; }
-.explorer treeview.view.expander { color: #7c7e92; }
-.explorer treeview.view.expander:hover { color: #dedee8; }
+.sessions-panel entry.session-search { margin: 8px 10px 4px 10px; padding: 4px 9px; min-height: 26px; background: #0e0e10; border: 1px solid #27272a; border-radius: 8px; color: #e4e4e7; }
+.sessions-panel entry.session-search:focus { border-color: #fafafa; }
+.sessions-panel label.session-section { color: #a1a1aa; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; padding: 12px 14px 4px 14px; }
+.sessions-panel label.session-empty { color: #52525b; font-size: 12px; padding: 4px 16px 6px 16px; }
+.sessions-panel button.session-row { padding: 5px 10px 5px 14px; margin: 0 6px; border-radius: 8px; }
+.sessions-panel button.session-row:hover { background: #18181b; }
+.sessions-panel button.session-row.current { background: #27272a; }
+.sessions-panel button.session-row label.session-title { color: #e4e4e7; }
+.sessions-panel button.session-row.current label.session-title { color: #fafafa; }
+.sessions-panel button.session-row label.attention { color: #a6d8a0; }
+.explorer treeview.view { background: #0c0c0e; color: #e4e4e7; }
+.explorer treeview.view:selected { background: #27272a; color: #fafafa; }
+.explorer treeview.view.expander { color: #71717a; }
+.explorer treeview.view.expander:hover { color: #e4e4e7; }
 paned > separator { background: transparent; background-image: none; min-width: 1px; min-height: 1px; }  /* The Explorer draws its own border. */
-.editor { background: #292b36; }
+.editor { background: #09090b; }
 .editor textview { font-family: monospace; font-size: 12px; }
-.editor-status { background: #262832; border-top: 1px solid #343642; padding: 1px 6px; }
-.editor-status label { color: #8e90a2; font-size: 11px; }
+.editor textview.markdown-preview { font-size: 13px; }
+.markdown-preview .md-table { background: #27272a; padding: 1px; }
+.markdown-preview .md-cell { background: #09090b; padding: 6px 10px; }
+.markdown-preview .md-head { background: #0e0e10; padding: 6px 10px; }
+.markdown-preview .md-cell label { color: #e4e4e7; }
+.markdown-preview .md-head label { color: #fafafa; font-weight: 600; }
+.editor-status { background: #0c0c0e; border-top: 1px solid #27272a; padding: 3px 14px; }
+.editor-status label { color: #a1a1aa; font-size: 11px; }
 .editor-status button { padding: 1px 8px; border-radius: 4px; }
-.editor-status button label { font-size: 11px; color: #9a9cb0; }
+.editor-status button label { font-size: 11px; color: #a1a1aa; }
 .editor-status button.del label { color: #ef8195; }
 .editor-status button.warn label { color: #e7ca8b; }
 .editor-status button.ok label { color: #a6d8a0; }
-.editor-status button:checked { background: #3a3c48; }
-.editor-status button.chip:checked label { color: #d18fb9; }
+.editor-status button:checked { background: #18181b; }
+.editor-status button.chip:checked label { color: #fafafa; }
 .editor-status label.del { color: #ef8195; }
-.editor-notice, .editor-find { background: #30323d; border-bottom: 1px solid #3e404c; padding: 6px 10px; }
+.editor-notice, .editor-find { background: #0e0e10; border-bottom: 1px solid #27272a; padding: 6px 10px; }
 .editor-find entry { padding: 3px 8px; min-height: 24px; }
 .editor-find button { padding: 3px 10px; }
-.problems, .problems list { background: #262832; }
-.problems { border-top: 1px solid #343642; }
+.problems, .problems list { background: #0c0c0e; }
+.problems { border-top: 1px solid #27272a; }
 .problems list row { padding: 4px 12px; border-radius: 0; margin: 0; }
-tooltip, tooltip.background { background-color: #30323d; border: 1px solid #464857; border-radius: 6px; }
-tooltip label { color: #dedee8; }
-.dock { background: #292b36; }
-.dock-rail, .dock-main { background: #2c2e39; border-radius: 12px; padding: 10px; }
+tooltip, tooltip.background { background-color: #0e0e10; border: 1px solid #27272a; border-radius: 8px; }
+tooltip label { color: #e4e4e7; }
+.dock { background: #09090b; }
+.dock-rail, .dock-main { background: #09090b; border: 1px solid #27272a; border-radius: 14px; padding: 12px; }
 .dock .tiny { font-size: 10px; }
-.dock .dim, .git-modal .dim { color: #7c7e92; }
-.dock .strong, .git-modal .strong { color: #f0eaf5; font-weight: bold; }
-.dock .accent-text, .git-modal .accent-text { color: #d18fb9; }
+.dock .dim, .git-modal .dim { color: #71717a; }
+.dock .strong, .git-modal .strong { color: #fafafa; font-weight: 600; }
+.dock .accent-text, .git-modal .accent-text { color: #fafafa; }
 .dock .cyan, .git-modal .cyan { color: #8dd4d0; }
 .dock .glyph, .git-modal .glyph { font-size: 13px; }
-.dock label.caret, .git-modal label.caret { color: #7c7e92; font-size: 9px; }
-.dock button.icon-btn, .git-modal button.icon-btn { padding: 3px 7px; border-radius: 8px; color: #9a9cb0; }
+.dock label.caret, .git-modal label.caret { color: #71717a; font-size: 9px; }
+.dock button.icon-btn, .git-modal button.icon-btn { padding: 3px 7px; border-radius: 8px; color: #a1a1aa; }
 .dock button.icon-btn:hover, .git-modal button.icon-btn:hover { background: rgba(255,255,255,0.05); }
-.dock label.pill, .git-modal label.pill { border-radius: 9px; padding: 0 6px; font-size: 10px; font-weight: bold; }
-.dock label.pill-primary, .git-modal label.pill-primary { background: rgba(209,143,185,0.18); color: #d18fb9; }
+.dock label.pill, .git-modal label.pill { border-radius: 9px; padding: 0 6px; font-size: 10px; font-weight: 600; }
+.dock label.pill-primary, .git-modal label.pill-primary { background: rgba(255,255,255,0.099); color: #fafafa; }
 .dock label.pill-danger { background: rgba(239,129,149,0.2); color: #ef8195; }
-.dock label.pill-quiet { background: rgba(255,255,255,0.05); color: #9a9cb0; }
+.dock label.pill-quiet { background: rgba(255,255,255,0.05); color: #a1a1aa; }
 .dock label.pill-warn { background: rgba(231,202,139,0.15); color: #e7ca8b; }
+.dock label.pill-ok { background: rgba(166,216,160,0.15); color: #a6d8a0; }
 .dock label.pill-cyan { background: rgba(141,212,208,0.2); color: #8dd4d0; }
 .dock-empty label { font-size: 12px; }
-.branch-card { background-image: linear-gradient(135deg, rgba(209,143,185,0.15), rgba(209,143,185,0.05) 55%, rgba(0,0,0,0)); border-radius: 12px;
+.branch-card { background: #0e0e10; border-radius: 12px;
                padding: 6px; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.05); }
 button.branch-pick { padding: 2px 4px; border-radius: 8px; }
 button.branch-pick:hover { background: rgba(255,255,255,0.05); }
-.branch-badge { background: rgba(209,143,185,0.15); border-radius: 8px; }
-label.branch-name { font-size: 13px; font-weight: bold; color: #f0eaf5; }
-button.sync-btn { background: rgba(66,68,79,0.7); border-radius: 8px; padding: 5px 8px; }
-button.sync-btn:hover { background: #42444f; }
+.branch-badge { background: rgba(255,255,255,0.083); border-radius: 8px; }
+label.branch-name { font-size: 13px; font-weight: 600; color: #fafafa; }
+button.sync-btn { background: rgba(39,39,42,0.7); border-radius: 8px; padding: 5px 8px; }
+button.sync-btn:hover { background: #27272a; }
 button.sync-btn label { font-size: 12px; }
-button.sync-btn.primary label { color: #d18fb9; }
-button.push-btn { background: rgba(209,143,185,0.12); border-radius: 8px; padding: 5px 8px; }
-button.push-btn:hover { background: rgba(209,143,185,0.2); }
-button.push-btn label { color: #d18fb9; font-weight: bold; font-size: 12px; }
+button.sync-btn.primary label { color: #fafafa; }
+button.push-btn { background: rgba(255,255,255,0.066); border-radius: 8px; padding: 5px 8px; }
+button.push-btn:hover { background: rgba(255,255,255,0.11); }
+button.push-btn label { color: #fafafa; font-weight: 600; font-size: 12px; }
 label.banner-error { background: rgba(239,129,149,0.1); color: #ef8195; border-radius: 8px; padding: 4px 8px; font-size: 11px; }
 .banner-error-box { background: rgba(239,129,149,0.1); border-radius: 8px; }
 .banner-error-box label.banner-error { background: transparent; }
 label.banner-warn { background: rgba(231,202,139,0.1); color: #e7ca8b; border-radius: 8px; padding: 6px 10px; font-size: 11px; }
-.pulse { background: #262832; border: 1px solid rgba(62,64,76,0.7); border-radius: 12px; padding: 6px; }
-.pulse-tile { background: rgba(58,60,72,0.5); border-radius: 8px; padding: 4px 2px; }
-label.pulse-value { font-size: 14px; font-weight: bold; }
-label.pulse-name { font-size: 9px; letter-spacing: 1px; color: #7c7e92; }
-.composer { border: 1px solid #3e404c; border-radius: 8px; background: #262832; }
-.composer textview, .composer textview text { background: rgba(41,43,54,0.7); color: #dedee8; font-size: 12px; }
-.composer-foot { background: rgba(58,60,72,0.5); border-top: 1px solid #3e404c; padding: 5px 8px; }
-label.placeholder { color: rgba(154,156,176,0.8); font-size: 12px; }
-button.draft-btn { border: 1px solid rgba(209,143,185,0.4); background: rgba(209,143,185,0.1); border-radius: 6px; padding: 1px 8px; }
-button.draft-btn:hover { background: rgba(209,143,185,0.2); }
-button.draft-btn label { color: #d18fb9; font-size: 11px; font-weight: bold; }
+.pulse { background: #0c0c0e; border: 1px solid rgba(39,39,42,0.7); border-radius: 12px; padding: 6px; }
+.pulse-tile { background: rgba(24,24,27,0.5); border-radius: 8px; padding: 4px 2px; }
+label.pulse-value { font-size: 14px; font-weight: 600; }
+label.pulse-name { font-size: 9px; letter-spacing: 1px; color: #71717a; }
+.composer { border: 1px solid #27272a; border-radius: 8px; background: #0c0c0e; }
+.composer textview, .composer textview text { background: rgba(9,9,11,0.7); color: #e4e4e7; font-size: 12px; }
+.composer-foot { background: rgba(24,24,27,0.5); border-top: 1px solid #27272a; padding: 5px 8px; }
+label.placeholder { color: rgba(161,161,170,0.8); font-size: 12px; }
+button.draft-btn { border: 1px solid rgba(255,255,255,0.22); background: rgba(255,255,255,0.055); border-radius: 8px; padding: 1px 8px; }
+button.draft-btn:hover { background: rgba(255,255,255,0.11); }
+button.draft-btn label { color: #fafafa; font-size: 11px; font-weight: 600; }
 button.commit-btn { padding: 5px 10px; }
-button.select, menubutton.select > button { background: rgba(41,43,54,0.7); border: 1px solid rgba(62,64,76,0.7); border-radius: 6px; padding: 2px 8px; }
-button.select label, menubutton.select > button label { font-size: 11px; color: #dedee8; }
-button.select.repo-switch { background: #262832; border-radius: 10px; padding: 7px 10px; }
-button.select.repo-switch:hover, button.select.repo-switch:checked { background: #3a3c48; }
-button.select.repo-switch label.select-value { font-size: 13px; font-weight: bold; color: #f0eaf5; }
-button.select.repo-switch label.menu-hint { font-family: monospace; font-size: 11px; color: #7c7e92; }
+button.select, menubutton.select > button { background: rgba(9,9,11,0.7); border: 1px solid rgba(39,39,42,0.7); border-radius: 8px; padding: 2px 8px; }
+button.select label, menubutton.select > button label { font-size: 11px; color: #e4e4e7; }
+button.select.repo-switch { background: #0c0c0e; border-radius: 10px; padding: 7px 10px; }
+button.select.repo-switch:hover, button.select.repo-switch:checked { background: #18181b; }
+button.select.repo-switch label.select-value { font-size: 13px; font-weight: 600; color: #fafafa; }
+button.select.repo-switch label.menu-hint { font-family: monospace; font-size: 11px; color: #71717a; }
 button.select.repo-switch label.caret { font-size: 10px; }
 .model-select { min-width: 150px; }
 .mono-select label { font-family: monospace; }
 .pane-tabs { border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 6px; margin-bottom: 4px; }
-button.pane-tab { padding: 2px 8px; border-radius: 6px; }
-button.pane-tab label { color: rgba(154,156,176,0.8); font-size: 11px; font-weight: bold; }
+button.pane-tab { padding: 2px 8px; border-radius: 8px; }
+button.pane-tab label { color: rgba(161,161,170,0.8); font-size: 11px; font-weight: 600; }
 button.pane-tab:hover { background: rgba(255,255,255,0.05); }
-button.pane-tab:hover label { color: #dedee8; }
-button.pane-tab.active { background: rgba(209,143,185,0.1); box-shadow: inset 2px 0 #d18fb9; }
-button.pane-tab.active label { color: #f0eaf5; }
+button.pane-tab:hover label { color: #e4e4e7; }
+button.pane-tab.active { background: #27272a; box-shadow: none; }
+button.pane-tab.active label { color: #fafafa; }
 .section-head { padding: 2px 4px; }
 button.section-toggle { padding: 0 2px; }
-button.section-toggle label { font-size: 12px; color: #9a9cb0; font-weight: bold; }
-button.section-toggle:hover label { color: #f0eaf5; }
+button.section-toggle label { font-size: 12px; color: #a1a1aa; font-weight: 600; }
+button.section-toggle:hover label { color: #fafafa; }
 .file-section { border-top: 1px solid rgba(255,255,255,0.05); padding-top: 4px; }
 button.link { padding: 0 2px; }
-button.link label { color: #d18fb9; font-size: 11px; }
+button.link label { color: #fafafa; font-size: 11px; }
 button.link:hover label { text-decoration: underline; }
 button.link-danger label { color: rgba(239,129,149,0.85); }
 button.link-cyan label { color: #8dd4d0; }
-label.empty-note { color: rgba(154,156,176,0.6); font-size: 11px; padding: 2px 8px; }
-.file-row { border-radius: 6px; padding-right: 4px; }
-.file-row:hover { background: rgba(74,68,89,0.6); }
+label.empty-note { color: rgba(161,161,170,0.6); font-size: 11px; padding: 2px 8px; }
+.file-row { border-radius: 8px; padding-right: 4px; }
+.file-row:hover { background: rgba(39,39,42,0.6); }
 button.file-open { padding: 1px 6px; }
-label.status-char { font-family: monospace; font-weight: bold; font-size: 11px; min-width: 14px; }
-label.file-path { font-size: 12px; color: #dedee8; }
+label.status-char { font-family: monospace; font-weight: 600; font-size: 11px; min-width: 14px; }
+label.file-path { font-size: 12px; color: #e4e4e7; }
 .file-row button.row-tool { padding: 1px 6px; opacity: 0; }
 .file-row:hover button.row-tool { opacity: 1; }
-.file-row button.row-tool label { color: #9a9cb0; font-size: 12px; }
-.file-row button.row-tool:hover label { color: #f0eaf5; }
+.file-row button.row-tool label { color: #a1a1aa; font-size: 12px; }
+.file-row button.row-tool:hover label { color: #fafafa; }
 .file-row button.row-tool-danger:hover label { color: #ef8195; }
 .file-row button.tone-ours label, .resolver button.tone-ours label { color: #8dd4d0; }
-.file-row button.tone-theirs label, .resolver button.tone-theirs label { color: #d18fb9; }
-.diff-stat label { font-family: monospace; font-size: 10px; font-weight: bold; }
+.file-row button.tone-theirs label, .resolver button.tone-theirs label { color: #fafafa; }
+.diff-stat label { font-family: monospace; font-size: 10px; font-weight: 600; }
 label.add-dim { color: rgba(166,216,160,0.35); }
 label.del-dim { color: rgba(239,129,149,0.35); }
-button.diff-stat-btn { padding: 0 4px; border-radius: 6px; }
-label.conflict-badge { background: rgba(239,129,149,0.15); color: #ef8195; border-radius: 9px; min-width: 16px; font-size: 10px; font-weight: bold; }
-label.resolved-badge { background: rgba(166,216,160,0.15); color: #a6d8a0; border-radius: 9px; min-width: 16px; font-size: 10px; font-weight: bold; }
-.drawer { background: #262832; border-left: 1px solid #464857; box-shadow: -8px 0 24px rgba(0,0,0,0.35); }
+button.diff-stat-btn { padding: 0 4px; border-radius: 8px; }
+label.conflict-badge { background: rgba(239,129,149,0.15); color: #ef8195; border-radius: 9px; min-width: 16px; font-size: 10px; font-weight: 600; }
+label.resolved-badge { background: rgba(166,216,160,0.15); color: #a6d8a0; border-radius: 9px; min-width: 16px; font-size: 10px; font-weight: 600; }
+.drawer { background: #0c0c0e; border-left: 1px solid #27272a; box-shadow: -8px 0 24px rgba(0,0,0,0.14); }
 .drawer-head { padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,0.05); }
 .shade { background: rgba(0,0,0,0.6); }
 .shade-light { background: rgba(0,0,0,0.4); }
 button.danger-outline label { color: #ef8195; }
-button.ghost label { color: #9a9cb0; }
-button.ghost:hover label { color: #f0eaf5; }
-.git-modal { background: #30323d; border: 1px solid #464857; border-radius: 14px; box-shadow: 0 16px 48px rgba(0,0,0,0.5); }
+button.ghost label { color: #a1a1aa; }
+button.ghost:hover label { color: #fafafa; }
+.git-modal { background: #0e0e10; border: 1px solid #27272a; border-radius: 14px; box-shadow: 0 16px 48px rgba(0,0,0,0.2); }
 .modal-head { padding: 12px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); }
-label.modal-title { color: #f0eaf5; font-weight: bold; font-size: 13px; }
-label.branch-chip { background: rgba(58,60,72,0.6); color: #9a9cb0; border-radius: 6px; padding: 1px 6px; font-family: monospace; font-size: 11px; }
+label.modal-title { color: #fafafa; font-weight: 600; font-size: 13px; }
+label.branch-chip { background: rgba(24,24,27,0.6); color: #a1a1aa; border-radius: 8px; padding: 1px 6px; font-family: monospace; font-size: 11px; }
 .modal-body { padding: 16px; }
-.git-modal label.muted { font-size: 12px; }
-.git-modal label.tiny { font-size: 10px; }
-.git-modal label.mono { font-family: monospace; }
-label.field-label { color: #9a9cb0; font-size: 11px; font-weight: bold; }
+.git-modal label.muted, .git-modal label.tiny { font-size: 13px; }  /* A dialog's sentences read at the system size. */
+.git-modal label.mono { font-family: monospace; font-size: 12px; }
+label.field-label { color: #a1a1aa; font-size: 11px; font-weight: 600; }
 .git-modal entry, .dock entry { font-size: 12px; }
-.modal-text, .modal-text text, .merge-message, .merge-message text { background: #262832; color: #dedee8; font-size: 12px; }
-.modal-text, .merge-message { border: 1px solid #474956; border-radius: 6px; }
-.term-pane { background: #1b1d25; border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); }
+.modal-text, .modal-text text, .merge-message, .merge-message text { background: #0c0c0e; color: #e4e4e7; font-size: 12px; }
+.modal-text, .merge-message { border: 1px solid #27272a; border-radius: 8px; }
+.term-pane { background: #09090b; border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); }
 .term-bar { background: rgba(255,255,255,0.03); border-bottom: 1px solid rgba(255,255,255,0.05); padding: 5px 12px; }
 label.dot-red { color: #ff5f57; font-size: 10px; } label.dot-yellow { color: #febc2e; font-size: 10px; } label.dot-green { color: #28c840; font-size: 10px; }
-label.term-title { font-family: monospace; font-size: 10.5px; color: #9a9cb0; }
-label.term-state { font-size: 10px; color: #7c7e92; }
-.term-body, .term-body text { background: #1b1d25; color: #dedee8; font-size: 11px; }
+label.term-title { font-family: monospace; font-size: 10.5px; color: #a1a1aa; }
+label.term-state { font-size: 10px; color: #71717a; }
+.term-body, .term-body text { background: #09090b; color: #e4e4e7; font-size: 11px; }
 .branch-list { border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; }
 .branch-list entry { border: none; border-bottom: 1px solid rgba(255,255,255,0.05); border-radius: 8px 8px 0 0; background: transparent; }
 button.branch-row { padding: 3px 8px; border-radius: 0; }
-button.branch-row:hover { background: rgba(74,68,89,0.6); }
-button.branch-row.active { background: rgba(209,143,185,0.1); }
+button.branch-row:hover { background: rgba(39,39,42,0.6); }
+button.branch-row.active { background: rgba(255,255,255,0.055); }
 button.branch-row label { font-size: 12px; }
-.segmented-row { background: rgba(58,60,72,0.6); border-radius: 8px; padding: 2px; }
-button.seg { padding: 3px 8px; border-radius: 6px; }
-button.seg label { font-size: 11px; color: #9a9cb0; }
-button.seg.active { background: #292b36; box-shadow: 0 1px 2px rgba(0,0,0,0.3); }
-button.seg.active label { color: #f0eaf5; font-weight: bold; }
+.segmented-row { background: rgba(24,24,27,0.6); border-radius: 8px; padding: 2px; }
+button.seg { padding: 3px 8px; border-radius: 8px; }
+button.seg label { font-size: 11px; color: #a1a1aa; }
+button.seg.active { background: #27272a; box-shadow: none; }
+button.seg.active label { color: #fafafa; font-weight: 600; }
 label.verdict { border-radius: 8px; padding: 5px 10px; font-size: 12px; }
-label.verdict-run { background: rgba(58,60,72,0.4); color: #9a9cb0; }
+label.verdict-run { background: rgba(24,24,27,0.4); color: #a1a1aa; }
 label.verdict-ok { background: rgba(166,216,160,0.1); color: #a6d8a0; }
 label.verdict-warn { background: rgba(231,202,139,0.1); color: #e7ca8b; }
 label.verdict-bad { background: rgba(239,129,149,0.1); color: #ef8195; }
 .merge-banner { border-radius: 16px; padding: 12px; }
 .merge-open { background: rgba(239,129,149,0.05); box-shadow: inset 0 0 0 1px rgba(239,129,149,0.3); }
 .merge-done { background: rgba(166,216,160,0.05); box-shadow: inset 0 0 0 1px rgba(166,216,160,0.3); }
-label.merge-icon { border-radius: 8px; min-width: 24px; min-height: 24px; font-weight: bold; }
+label.merge-icon { border-radius: 8px; min-width: 24px; min-height: 24px; font-weight: 600; }
 .merge-open label.merge-icon { background: rgba(239,129,149,0.15); }
 .merge-done label.merge-icon { background: rgba(166,216,160,0.15); }
-progressbar.merge-progress trough { min-height: 4px; background: rgba(0,0,0,0.2); border-radius: 4px; border: none; }
+progressbar.merge-progress trough { min-height: 4px; background: rgba(255,255,255,0.08); border-radius: 4px; border: none; }
 progressbar.merge-progress progress { min-height: 4px; border-radius: 4px; border: none; }
 progressbar.merge-progress.del progress { background: #ef8195; }
 progressbar.merge-progress.ok progress { background: #a6d8a0; }
 button.ai-line { padding: 3px 6px; border-radius: 8px; }
 .resolver-head, .resolver-actions, .block-bar, .resolver-foot { padding: 6px 4px; }
 .resolver-head { border-bottom: 1px solid rgba(255,255,255,0.05); }
-label.side-chip { border-radius: 6px; padding: 1px 6px; font-size: 10px; font-family: monospace; }
+label.side-chip { border-radius: 8px; padding: 1px 6px; font-size: 10px; font-family: monospace; }
 label.side-ours { background: rgba(141,212,208,0.12); color: #8dd4d0; }
-label.side-theirs { background: rgba(209,143,185,0.12); color: #d18fb9; }
+label.side-theirs { background: rgba(255,255,255,0.066); color: #fafafa; }
 button.lens { padding: 1px 6px; border-radius: 4px; }
-button.lens label { font-size: 11px; color: #9a9cb0; }
+button.lens label { font-size: 11px; color: #a1a1aa; }
 button.lens:hover { background: rgba(255,255,255,0.05); }
 .resolver textview { font-family: monospace; font-size: 12px; }
-button.chip-btn { border: 1px solid #4a4c58; border-radius: 9px; padding: 1px 8px; }
-button.chip-btn label { font-size: 11px; color: #9a9cb0; }
-label.step-done, label.step-now { color: #d18fb9; font-size: 8px; }
-label.step-todo { color: rgba(154,156,176,0.3); font-size: 8px; }
+button.chip-btn { border: 1px solid #3f3f46; border-radius: 9px; padding: 1px 8px; }
+button.chip-btn label { font-size: 11px; color: #a1a1aa; }
+label.step-done, label.step-now { color: #fafafa; font-size: 8px; }
+label.step-todo { color: rgba(161,161,170,0.3); font-size: 8px; }
 label.done-mark { font-size: 30px; }
 button.small-btn { padding: 1px 6px; }
 button.small-btn label { font-size: 10px; }
-.history-frame { background: rgba(0,0,0,0.1); border-radius: 8px; }
-.branch-side { border-right: 1px solid rgba(62,64,76,0.6); background: rgba(38,40,50,0.25); }
-label.side-head { padding: 8px 12px; border-bottom: 1px solid rgba(62,64,76,0.6); }
-button.side-item { padding: 3px 8px; border-radius: 6px; }
-button.side-item label { font-size: 12px; color: #9a9cb0; }
-button.side-item.active { background: rgba(209,143,185,0.15); }
-button.side-item.active label { color: #d18fb9; }
-label.side-group { font-size: 10px; font-weight: bold; letter-spacing: 1px; color: rgba(154,156,176,0.7); padding: 4px 8px 0 8px; }
+.history-frame { background: rgba(255,255,255,0.03); border-radius: 8px; }
+.branch-side { border-right: 1px solid rgba(39,39,42,0.6); background: rgba(12,12,14,0.25); }
+label.side-head { padding: 8px 12px; border-bottom: 1px solid rgba(39,39,42,0.6); }
+button.side-item { padding: 3px 8px; border-radius: 8px; }
+button.side-item label { font-size: 12px; color: #a1a1aa; }
+button.side-item.active { background: rgba(255,255,255,0.083); }
+button.side-item.active label { color: #fafafa; }
+label.side-group { font-size: 10px; font-weight: 600; letter-spacing: 1px; color: rgba(161,161,170,0.7); padding: 4px 8px 0 8px; }
 .graph-header { border-bottom: 1px solid rgba(255,255,255,0.05); padding: 4px 8px; }
-label.col-head { font-size: 9px; font-weight: bold; letter-spacing: 1px; color: rgba(154,156,176,0.6); }
+label.col-head { font-size: 9px; font-weight: 600; letter-spacing: 1px; color: rgba(161,161,170,0.6); }
 button.wip-row { padding: 0 8px; min-height: 30px; border-radius: 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
-label.wip-node { border: 2px dashed rgba(154,156,176,0.6); border-radius: 9px; min-width: 14px; min-height: 14px; font-size: 9px; color: #9a9cb0; margin-left: 3px; }
-label.wip-text { font-style: italic; color: #9a9cb0; font-size: 12px; }
+label.wip-node { border: 2px dashed rgba(161,161,170,0.6); border-radius: 9px; min-width: 14px; min-height: 14px; font-size: 9px; color: #a1a1aa; margin-left: 3px; }
+label.wip-text { font-style: italic; color: #a1a1aa; font-size: 12px; }
 .graph-list, .graph-list row { background: transparent; }
 .graph-list row.graph-row { padding: 0 8px; min-height: 30px; border-radius: 0; margin: 0; }
-.graph-list row.graph-row:hover { background: rgba(74,68,89,0.4); }
-.graph-list row.graph-row:selected { background: rgba(209,143,185,0.18); }
-label.commit-msg { font-size: 12px; color: #dedee8; }
-label.body-chip { background: rgba(255,255,255,0.1); border-radius: 4px; padding: 0 4px; font-size: 9px; font-weight: bold; color: #9a9cb0; }
+.graph-list row.graph-row:hover { background: rgba(39,39,42,0.4); }
+.graph-list row.graph-row:selected { background: rgba(255,255,255,0.099); }
+label.commit-msg { font-size: 12px; color: #e4e4e7; }
+label.body-chip { background: rgba(255,255,255,0.1); border-radius: 4px; padding: 0 4px; font-size: 9px; font-weight: 600; color: #a1a1aa; }
 button.load-more { margin: 8px; }
-label.ref-pill { border-radius: 4px; padding: 0 6px; font-size: 10px; font-weight: bold; }
-label.branch-pill { background: rgba(255,255,255,0.05); color: #dedee8; }
+label.ref-pill { border-radius: 4px; padding: 0 6px; font-size: 10px; font-weight: 600; }
+label.branch-pill { background: rgba(255,255,255,0.05); color: #e4e4e7; }
 label.tag-pill { background: rgba(231,202,139,0.15); color: #e7ca8b; }
-label.head-pill { color: #f0eaf5; }
-.commit-detail { border-left: 1px solid rgba(255,255,255,0.05); background: rgba(48,50,61,0.4); }
+label.head-pill { color: #fafafa; }
+.commit-detail { border-left: 1px solid rgba(255,255,255,0.05); background: rgba(14,14,16,0.4); }
 .detail-head { padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,0.05); }
 button.hash-chip { background: rgba(255,255,255,0.05); border-radius: 4px; padding: 0 6px; }
-button.hash-chip label { font-family: monospace; font-size: 10px; color: #9a9cb0; }
-button.hash-chip:hover label { color: #f0eaf5; }
+button.hash-chip label { font-family: monospace; font-size: 10px; color: #a1a1aa; }
+button.hash-chip:hover label { color: #fafafa; }
 .detail-body { padding: 12px; }
-label.detail-title { font-size: 13px; font-weight: bold; color: #f0eaf5; }
-label.detail-body-text { background: rgba(0,0,0,0.15); border-radius: 6px; padding: 6px 8px; font-size: 11.5px; color: #9a9cb0; }
+label.detail-title { font-size: 13px; font-weight: 600; color: #fafafa; }
+label.detail-body-text { background: rgba(255,255,255,0.04); border-radius: 8px; padding: 6px 8px; font-size: 11.5px; color: #a1a1aa; }
 .files-strip { border-top: 1px solid rgba(255,255,255,0.05); border-bottom: 1px solid rgba(255,255,255,0.05); padding: 6px 0; }
-label.status-badge { border-radius: 4px; min-width: 16px; font-size: 9px; font-weight: bold; }
+label.status-badge { border-radius: 4px; min-width: 16px; font-size: 9px; font-weight: 600; }
 label.status-badge.add { background: rgba(166,216,160,0.15); } label.status-badge.warn { background: rgba(231,202,139,0.15); }
 label.status-badge.del { background: rgba(239,129,149,0.15); } label.status-badge.cyan { background: rgba(141,212,208,0.15); }
 .viewer-head { padding: 6px 8px; border-bottom: 1px solid rgba(255,255,255,0.05); }
 .blame label { font-size: 11px; }
-label.blame-focus { background: rgba(209,143,185,0.12); }
+label.blame-focus { background: rgba(255,255,255,0.066); }
 button.history-row { padding: 4px 10px; border-radius: 0; }
-button.history-row.active { background: rgba(209,143,185,0.12); }
-.status-strip { border: 1px solid rgba(62,64,76,0.6); background: rgba(38,40,50,0.6); border-radius: 8px; padding: 5px 8px; }
-button.new-request { background: rgba(209,143,185,0.15); border-radius: 8px; padding: 5px 12px; }
-button.new-request:hover { background: rgba(209,143,185,0.25); }
-button.new-request label { color: #d18fb9; font-size: 11px; font-weight: bold; }
-.blocked-card { border: 1px solid rgba(62,64,76,0.6); background: #262832; border-radius: 16px; padding: 20px; }
-.request-row { border: 1px solid rgba(62,64,76,0.6); background: rgba(38,40,50,0.6); border-radius: 8px; padding-right: 6px; }
-.request-row:hover { border-color: #464857; }
+button.history-row.active { background: rgba(255,255,255,0.066); }
+.status-strip { border: 1px solid rgba(39,39,42,0.6); background: rgba(12,12,14,0.6); border-radius: 8px; padding: 5px 8px; }
+button.new-request { background: rgba(255,255,255,0.083); border-radius: 8px; padding: 5px 12px; }
+button.new-request:hover { background: rgba(255,255,255,0.138); }
+button.new-request label { color: #fafafa; font-size: 11px; font-weight: 600; }
+.blocked-card { border: 1px solid rgba(39,39,42,0.6); background: #0c0c0e; border-radius: 16px; padding: 20px; }
+.request-row { border: 1px solid rgba(39,39,42,0.6); background: rgba(12,12,14,0.6); border-radius: 8px; padding-right: 6px; }
+.request-row:hover { border-color: #27272a; }
 .request-row.fresh { border-color: rgba(141,212,208,0.4); background: rgba(141,212,208,0.05); }
-.request-row.mine { border-color: rgba(209,143,185,0.3); }
+.request-row.mine { border-color: rgba(255,255,255,0.165); }
+.review-thread-list { padding: 2px 10px 12px 36px; }
+.accordion-header { margin: 10px 0 2px 0; }
+.accordion { background: #0c0c0e; border: 1px solid #27272a; border-radius: 8px; }
+.accordion-item { border-bottom: 1px solid #27272a; }
+.accordion-item:last-child { border-bottom: none; }
+button.accordion-head { padding: 9px 12px; border-radius: 0; }
+button.accordion-head:hover { background: #18181b; }
+.accordion-item.open button.accordion-head { background: #0e0e10; }
+.accordion-item:first-child button.accordion-head { border-radius: 8px 8px 0 0; }
+.accordion-item:last-child:not(.open) button.accordion-head { border-radius: 0 0 8px 8px; }
+.accordion-item:first-child:last-child:not(.open) button.accordion-head { border-radius: 8px; }
+.accordion-body { background: #0e0e10; padding: 2px 18px 14px 66px; }
+.accordion-item:last-child .accordion-body { border-radius: 0 0 8px 8px; }
+label.accordion-chevron { color: #71717a; font-size: 13px; min-width: 12px; }
+button.accordion-head:hover label.accordion-chevron { color: #e4e4e7; }
+label.review-avatar { min-width: 22px; min-height: 22px; border-radius: 11px; background: rgba(255,255,255,0.099); color: #fafafa;
+                      font-size: 10px; font-weight: 600; }
+label.review-author { color: #fafafa; font-weight: 600; }
+label.review-summary { color: #a1a1aa; }
+label.review-body { color: #e4e4e7; }  /* Review text is read at length: the desktop's own font and size, never a px size. */
+label.review-body link { color: #fafafa; }
+.thread-comment { border-left: 2px solid #27272a; padding-left: 12px; }
+.accordion-actions { margin-top: 2px; }
+.screen-icon { background: #0c0c0e; border: 1px solid #27272a; border-radius: 12px; padding: 11px; }
+button.tool-btn { border: 1px solid #27272a; border-radius: 8px; padding: 7px 9px; min-height: 0; min-width: 0; }
+button.tool-btn:hover { background: #18181b; border-color: #3f3f46; }
+button.tool-btn.accent { background: #fafafa; border-color: #fafafa; }
+button.tool-btn.accent:hover { background: #e4e4e7; }
+button.tool-btn.tool-danger:hover { background: rgba(239,129,149,0.2); border-color: #ef8195; }
+.seg { background: #18181b; border-radius: 10px; padding: 3px; }
+.seg button { border: 1px solid transparent; border-radius: 8px; padding: 4px 16px; }
+.seg button label { color: #a1a1aa; font-weight: 600; }
+.seg button:checked { background: #09090b; border-color: #27272a; }
+.seg button:checked label { color: #fafafa; }
+.rule-body { padding: 4px 16px 14px 40px; }
+.rule-list { margin-top: 2px; }
+label.rule-pill { background: rgba(255,255,255,0.05); color: #a1a1aa; border-radius: 9px; padding: 0 7px; font-size: 10px; font-weight: 600; }
+label.rule-pill-bad { background: rgba(239,129,149,0.2); color: #ef8195; }
+.accordion-actions button.tone-theirs label { color: #fafafa; }
+.dock button.small, .git-modal button.small { padding: 3px 10px; }
+.dock button.small label, .git-modal button.small label { font-size: 11px; }
+label.accordion-note { margin-top: 10px; }
+.review-quote { background: #0c0c0e; border: 1px solid #27272a; border-radius: 8px; padding: 10px 12px; }
 label.state-bar { min-width: 4px; border-radius: 8px 0 0 8px; }
-label.open-bar { background: #a6d8a0; } label.draft-bar { background: rgba(154,156,176,0.4); }
+label.open-bar { background: #a6d8a0; } label.draft-bar { background: rgba(161,161,170,0.4); }
 label.request-icon { font-size: 12px; margin-top: 8px; }
 button.request-open { padding: 6px 2px; }
-label.request-title { font-size: 13px; font-weight: bold; color: #dedee8; }
-.status { background: #232530; border-top: 1px solid #343642; padding: 6px 16px; color: #8e90a2; font-size: 11px; }
-.agent-tools { color: #ff9cab; }
-.card separator { background: #3e404c; min-height: 1px; }
-.tool-name { color: #f0eaf5; font-weight: bold; }
-.card button.chip, .card button.small { border: 1px solid #4a4c58; padding: 3px 10px; }
-.card button.chip label, .card button.small label { color: #9a9cb0; font-size: 11px; }
-.card button.chip:hover label, .card button.small:hover label { color: #f0eaf5; }
-.card button.chip:checked { background: #3a3c48; border-color: #d18fb9; }
-.card button.chip:checked label { color: #d18fb9; }
+label.request-title { font-size: 13px; font-weight: 600; color: #e4e4e7; }
+.status { background: #09090b; border-top: 1px solid #27272a; padding: 8px 20px; color: #a1a1aa; font-size: 11px; }
+.agent-tools { color: #d4d4d8; }
+.card separator { background: #27272a; min-height: 1px; }
+.tool-name { color: #fafafa; font-weight: 600; }
+.card button.chip, .card button.small { border: 1px solid #3f3f46; padding: 3px 10px; }
+.card button.chip label, .card button.small label { color: #a1a1aa; font-size: 11px; }
+.card button.chip:hover label, .card button.small:hover label { color: #fafafa; }
+.card button.chip:checked { background: #18181b; border-color: #fafafa; }
+.card button.chip:checked label { color: #fafafa; }
 .card button.row-tool { padding: 2px 8px; }
-.card button.row-tool label { color: #8e90a2; }
+.card button.row-tool label { color: #a1a1aa; }
 .card button.row-tool:hover label { color: #ef8195; }
-.sample { background: #262832; border-radius: 6px; padding: 2px 2px 2px 10px; }
-.skill-side { background: #262832; border: 1px solid #343642; border-radius: 10px; }
+.sample { background: #0c0c0e; border-radius: 8px; padding: 2px 2px 2px 10px; }
+.skill-side { background: #0c0c0e; border: 1px solid #27272a; border-radius: 10px; }
 .skill-side list { background: transparent; padding: 6px; }
 .skill-side list row { padding: 10px 12px; margin-bottom: 2px; }
-.skill-side list row:selected { background: #4a4459; }
-.skill-detail { background: #30323d; border: 1px solid #3e404c; border-radius: 10px; }
+.skill-side list row:selected { background: #27272a; }
+.skill-detail { background: #0e0e10; border: 1px solid #27272a; border-radius: 10px; }
 .skill-detail .screen-title { font-size: 18px; }
-.skill-detail label.skill-about { color: #dedee8; font-size: 14px; }
-.skill-detail button.chip, .skill-detail button.small { border: 1px solid #4a4c58; padding: 3px 12px; }
-.skill-detail button.chip label, .skill-detail button.small label { color: #9a9cb0; font-size: 11px; }
-.skill-detail button.chip:hover label, .skill-detail button.small:hover label { color: #f0eaf5; }
-.skill-detail button.chip:checked { background: #3a3c48; border-color: #d18fb9; }
-.skill-detail button.chip:checked label { color: #d18fb9; }
+.skill-detail label.skill-about { color: #e4e4e7; font-size: 14px; }
+.skill-detail button.chip, .skill-detail button.small { border: 1px solid #3f3f46; padding: 3px 12px; }
+.skill-detail button.chip label, .skill-detail button.small label { color: #a1a1aa; font-size: 11px; }
+.skill-detail button.chip:hover label, .skill-detail button.small:hover label { color: #fafafa; }
+.skill-detail button.chip:checked { background: #18181b; border-color: #fafafa; }
+.skill-detail button.chip:checked label { color: #fafafa; }
 .skill-detail button.row-tool { padding: 2px 10px; }
-.skill-detail button.row-tool label { color: #8e90a2; }
-.skill-detail button.row-tool:hover label { color: #f0eaf5; }
-.skill-detail .diff textview, .skill-detail .diff text { background: #262832; color: #c8c8d4; font-size: 12px; }
-.card combobox button { background: #262832; border: 1px solid #474956; border-radius: 6px; padding: 6px 10px; }
-.card combobox button:hover { background: #2e303b; }
-headerbar label.tool-count.attention { background: #d18fb9; color: #1f1c27; border-radius: 9px; padding: 0 5px; }
-.term-strip .strip-tab label.attention { color: #d18fb9; }
+.skill-detail button.row-tool label { color: #a1a1aa; }
+.skill-detail button.row-tool:hover label { color: #fafafa; }
+.skill-detail .diff textview, .skill-detail .diff text { background: #0c0c0e; color: #d4d4d8; font-size: 12px; }
+.card combobox button { background: #0c0c0e; border: 1px solid #27272a; border-radius: 8px; padding: 6px 10px; }
+.card combobox button:hover { background: #18181b; }
+.term-strip .strip-tab label.attention { color: #a6d8a0; }
+.capture-tool { color: #d4d4d8; }
+.capture-bar { background: #0e0e10; border: 1px solid #27272a; border-radius: 10px; padding: 3px; }
+.capture-bar button { padding: 6px; min-width: 0; min-height: 0; }
+.capture-bar button:checked { background: #27272a; }
+.capture-bar button:checked:hover { background: #3f3f46; }
+.capture-bar button:disabled image { opacity: 0.35; }
+label.capture-size { background: #0c0c0e; color: #e4e4e7; border: 1px solid #27272a; border-radius: 9px; padding: 2px 9px; font-family: monospace; font-size: 11px; }
+label.capture-hint { background: #0e0e10; color: #e4e4e7; border: 1px solid #27272a; border-radius: 10px; padding: 8px 16px; font-size: 12px; }
+popover.capture-colors { padding: 4px; }
+popover.capture-colors button { padding: 5px; min-width: 0; min-height: 0; }
 '''
-PALETTE = ['#292b36', '#ef8195', '#a6d8a0', '#e7ca8b', '#8fb7ec', '#cd9cdb', '#8dd4d0', '#dfdfe8', '#666b80', '#ff9cab', '#bce9b6', '#f4dba6', '#b0cfff', '#e5baff', '#a6eee6', '#ffffff']
+PALETTE = ['#09090b', '#ef8195', '#a6d8a0', '#e7ca8b', '#8fb7ec', '#cd9cdb', '#8dd4d0', '#e4e4e7', '#71717a', '#ff9cab', '#bce9b6', '#f4dba6', '#b0cfff', '#e5baff', '#a6eee6', '#fafafa']
 
 def label(text, style=None):
     w = Gtk.Label(label=text, xalign=0)
@@ -533,7 +815,11 @@ def label(text, style=None):
     return w
 
 def button(text, callback, style=None):
-    w = Gtk.Button(label=text)
+    if glyph_split(text)[0]:
+        w = Gtk.Button()
+        w.add(GlyphLabel(text, (), tint=(style,) if style else ()))
+    else:
+        w = Gtk.Button(label=text)
     w.connect('clicked', callback)
     if style:
         w.get_style_context().add_class(style)
@@ -550,32 +836,44 @@ def rgba(value, themed=True):
 LIGHT = False
 UI_FONT = Pango.FontDescription.from_string('Sans 11')
 MONO_FONT = Pango.FontDescription.from_string('Monospace 11')
-DESIGN_SIZE = 11  # The interface font size (pt) the CSS pixel sizes were drawn for.
+BODY_PX = 13  # The CSS was drawn with 13px body text: that size is the desktop's interface font size, the rest in proportion.
+SMALLEST_TEXT = 0.8  # Captions, pills and section headers never drop below 80% of the desktop's font size.
 LIGHT_TONES = {
     # Surfaces: page, header / strip / entries, status bar, raised (sidebar, popovers), hovers, borders, selection.
-    '#292b36': '#f7f6fa', '#262832': '#efedf4', '#232530': '#e8e6ee', '#30323d': '#e9e7ef', '#2e303b': '#eae8f0',
-    '#2c2e39': '#eceaf1', '#1b1d25': '#ffffff', '#464857': '#cfccd9', '#3e404c': '#d9d6e1', '#343642': '#dfdce6',
-    '#3a3c48': '#e0dde8', '#42444f': '#d8d5e0', '#4a4c58': '#d2cfdb', '#474956': '#d5d2dd', '#4c4e5a': '#cecbd8',
-    '#4d4f5c': '#cdcad6', '#4a4459': '#ead9ea', '#544d63': '#e2cfe3',
+    '#1a1d21': '#f7f6fa', '#16181c': '#efedf4', '#131518': '#e8e6ee', '#222529': '#e9e7ef', '#202327': '#eae8f0',
+    '#1e2125': '#eceaf1', '#0e1012': '#ffffff', '#3b3d42': '#cfccd9', '#313337': '#d9d6e1', '#2a2c30': '#dfdce6',
+    '#2a2d32': '#e0dde8', '#33363b': '#d8d5e0', '#42454a': '#d2cfdb', '#3f4247': '#d5d2dd', '#3d4045': '#cecbd8',
+    '#45484d': '#cdcad6', '#4a2d4d': '#ead9ea', '#57375a': '#e2cfe3',
     # Text: primary, bright, muted, hints, disabled.
     '#dedee8': '#2e2c38', '#d9d9e5': '#34323e', '#c8c8d4': '#3e3c4a', '#e3e0ed': '#2a2834', '#f0eaf5': '#1d1b26',
     '#ece8f4': '#211f2a', '#9a9cb0': '#626478', '#8e90a2': '#6a6c7e', '#8e90a4': '#6a6c80', '#7c7e92': '#77798c',
-    '#666b80': '#8a8d9e', '#6a6c7a': '#9a9cac', '#626476': '#a3a5b4',
+    '#666b80': '#8a8d9e', '#62656b': '#9a9cac', '#626476': '#a3a5b4',
     # Accent, error and the identity colors, deepened so they read on a light page.
     '#d18fb9': '#b4568e', '#df9fc8': '#c0649b', '#db8dbc': '#bf5d98', '#df9bc6': '#b4568e', '#e5baff': '#9255bf',
     '#1f1c27': '#ffffff', '#ef8195': '#c93c56', '#e7a37c': '#c0652f', '#8fb7ec': '#3a73bf', '#a6d8a0': '#3d8a38',
     '#e7ca8b': '#9c7410', '#8dd4d0': '#1d8a85', '#cd9cdb': '#9452ab', '#ff9cab': '#cf4560',
     '#bce9b6': '#4a9a44', '#f4dba6': '#b08418', '#b0cfff': '#4a84cf', '#a6eee6': '#25a09a',
 }
+LIGHT_TONES.update({  # shadcn/ui zinc, white theme: background, muted fills, borders, text, primary.
+    '#09090b': '#ffffff', '#0c0c0e': '#fafafa', '#0e0e10': '#fafafa', '#18181b': '#f4f4f5', '#27272a': '#e4e4e7', '#3f3f46': '#d4d4d8',
+    '#52525b': '#a1a1aa', '#71717a': '#8b8b94', '#a1a1aa': '#71717a', '#e4e4e7': '#27272a', '#fafafa': '#18181b', '#d4d4d8': '#3f3f46',
+    '#18181c': '#fafafa', '#ef8195': '#dc2626', '#a6d8a0': '#16a34a', '#e7ca8b': '#d97706'})
+# The dark theme's neutrals come from the user's reference picture (Claude's own dark chat, 2026-12-17: "its too black, did i not
+# provide a color for dark mode?"), measured pixel by pixel: page #191919, user bubble #252525, composer #303030 with a #404040 edge,
+# body text #efefef, muted #9c9c9c, a #282a36 code box. Neutral grays, no blue tint; the zinc keys stay what the CSS is written in.
+DARK_TONES = {'#09090b': '#191919', '#0c0c0e': '#1e1e1e', '#0e0e10': '#212121', '#18181b': '#252525', '#27272a': '#303030',
+              '#3f3f46': '#404040', '#52525b': '#5e5e5e', '#71717a': '#7b7b7b', '#a1a1aa': '#9c9c9c', '#d4d4d8': '#cfcfcf',
+              '#e4e4e7': '#ececec', '#fafafa': '#f6f6f6', '#18181c': '#191919', '#282a36': '#282a36'}
+LIGHT_TONES['#282a36'] = '#f4f4f5'  # The code box of a tool call: Claude's dark #282a36, the same light fill as before.
 PALETTE_LIGHT = ['#2e2c38', '#c93c56', '#3d8a38', '#9c7410', '#3a73bf', '#9452ab', '#1d8a85', '#8e90a2',
                  '#77798c', '#d4485e', '#4a9a44', '#b08418', '#4a84cf', '#a564bd', '#25a09a', '#a3a5b4']
 
 
 def tone(color):
     """A palette color ('#rrggbb', optionally with alpha) in the current appearance."""
-    if not LIGHT or not isinstance(color, str) or not color.startswith('#') or len(color) < 7:
+    if not isinstance(color, str) or not color.startswith('#') or len(color) < 7:
         return color
-    return LIGHT_TONES.get(color[:7].lower(), color[:7]) + color[7:]
+    return (LIGHT_TONES if LIGHT else DARK_TONES).get(color[:7].lower(), color[:7]) + color[7:]
 
 
 def interface_settings():
@@ -584,6 +882,18 @@ def interface_settings():
     if source and source.lookup('org.gnome.desktop.interface', True):
         return Gio.Settings.new('org.gnome.desktop.interface')
     return None
+
+
+APPEARANCE = None  # The style the top bar's switch chose in this run ('light' or 'dark'); None until it is used.
+
+
+def saved_appearance():
+    """The style saved in workspace.json by the top bar's switch: 'light' or 'dark' (the default)."""
+    try:
+        value = json.loads(STORE.read_text()).get('settings', {}).get('appearance')
+    except (OSError, ValueError, AttributeError):
+        value = None
+    return value if value in ('light', 'dark') else 'dark'
 
 
 def read_appearance(settings=None):
@@ -598,11 +908,40 @@ def read_appearance(settings=None):
     gtk = Gtk.Settings.get_default()
     if not ui and gtk is not None:
         ui = gtk.get_property('gtk-font-name')
-    forced = os.environ.get('NOCTURNE_APPEARANCE')
-    # GNOME's "default" style is Light; without GNOME's settings Nocturne stays dark.
-    LIGHT = forced == 'light' if forced in ('light', 'dark') else scheme in ('default', 'prefer-light')
+    # The desktop's Light / Dark setting is ignored: Nocturne has its own switch in the top bar (user, 2026-12-17: "use this in dark
+    # mode and add switcher"; dark is the default, white is shadcn/ui's light theme from 2026-12-15). NOCTURNE_APPEARANCE=light|dark
+    # overrides it for checks. The CSS is written dark and toned to white by LIGHT_TONES.
+    LIGHT = (os.environ.get('NOCTURNE_APPEARANCE') or APPEARANCE or saved_appearance()) == 'light'
     UI_FONT = sized_font(ui, 'Sans 11')
     MONO_FONT = sized_font(mono, 'Monospace 11')
+
+
+def palette_shift(was_light):
+    """{color: color} that turns what the style `was_light` drew into what the current style draws, for every palette key. Colors
+    baked into Pango markup (a shell command's green words, a heading) are recolored in place with it, never by drawing the
+    row again. Two keys that share a color in the old style but not in the new one are left out: no markup uses them."""
+    pairs = {}
+    for key in set(LIGHT_TONES) | set(DARK_TONES):
+        old = (LIGHT_TONES if was_light else DARK_TONES).get(key, key)
+        pairs.setdefault(old, set()).add((LIGHT_TONES if LIGHT else DARK_TONES).get(key, key))
+    return {old: next(iter(new)) for old, new in pairs.items() if len(new) == 1}
+
+
+def recolor_markup(markup, shift):
+    return re.sub(r'#[0-9a-fA-F]{6}\b', lambda m: shift.get(m.group().lower(), m.group()), markup)
+
+
+def retone_labels(root, shift):
+    """Recolor, in place, the markup of every label under `root` (the widgets stay; only their text takes the new colors)."""
+    stack = [root]
+    while stack:
+        widget = stack.pop()
+        if isinstance(widget, Gtk.Label) and widget.get_use_markup():
+            markup = widget.get_label()
+            if '#' in markup and (fresh := recolor_markup(markup, shift)) != markup:
+                widget.set_markup(fresh)
+        if isinstance(widget, Gtk.Container):
+            stack.extend(widget.get_children())
 
 
 def sized_font(text, fallback):
@@ -621,33 +960,41 @@ def font_points(font):
 def themed_css():
     """CSS in the current appearance: light colors when the desktop is Light, sizes and monospace from the desktop's fonts."""
     text = CSS.decode()
-    if LIGHT:
-        text = re.sub(r'#[0-9a-fA-F]{6}\b', lambda m: tone(m.group()), text)
+    text = re.sub(r'#[0-9a-fA-F]{6}\b', lambda m: tone(m.group()), text)
 
-        def shade(match):
-            r, g, b, alpha = match.groups()
-            if (r, g, b) == ('255', '255', '255'):
-                return f'rgba(0,0,0,{alpha})'  # A white highlight on dark is a dark one on light.
-            light = LIGHT_TONES.get('#%02x%02x%02x' % (int(r), int(g), int(b)))
-            return 'rgba(%d,%d,%d,%s)' % (*(int(light[i:i + 2], 16) for i in (1, 3, 5)), alpha) if light else match.group()
-        text = re.sub(r'rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)', shade, text)
-    scale = font_points(UI_FONT) / DESIGN_SIZE
-    if scale != 1:
-        text = re.sub(r'font-size:\s*([\d.]+)px', lambda m: f'font-size: {round(float(m.group(1)) * scale * 2) / 2:g}px', text)
+    def shade(match):
+        r, g, b, alpha = match.groups()
+        if LIGHT and (r, g, b) == ('255', '255', '255'):
+            return f'rgba(0,0,0,{alpha})'  # A white highlight on dark is a dark one on light.
+        mapped = tone('#%02x%02x%02x' % (int(r), int(g), int(b)))
+        return 'rgba(%d,%d,%d,%s)' % (*(int(mapped[i:i + 2], 16) for i in (1, 3, 5)), alpha)
+    text = re.sub(r'rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)', shade, text)
+    # Every CSS size becomes points relative to the desktop's interface font, so all text follows the system font size
+    # (and its text scaling) instead of fixed pixels that read smaller than the system's own text.
+    base = font_points(UI_FONT)
+
+    def points(match):
+        px = float(match.group(1))
+        ratio = px / BODY_PX if px < 9 else max(px / BODY_PX, SMALLEST_TEXT)  # Under 9px are glyph marks, not text.
+        return f'font-size: {round(base * ratio * 4) / 4:g}pt'
+    text = re.sub(r'font-size:\s*([\d.]+)px', points, text)
     mono = (MONO_FONT.get_family() or 'monospace').replace('"', '')
     text = text.replace('font-family: monospace', f'font-family: "{mono}", monospace')
+    ui = (UI_FONT.get_family() or 'sans-serif').replace('"', '')
+    text = f'window, popover, menu, tooltip {{ font-family: "{ui}", sans-serif; }}\n' + text  # Rules that name monospace still win.
     text += f'\n.editor textview, .resolver textview {{ font-family: "{mono}", monospace; font-size: {font_points(MONO_FONT):g}pt; }}\n'
+    text += f'.editor textview.markdown-preview {{ font-family: "{ui}", sans-serif; font-size: {base:g}pt; }}\n'  # Prose, not code.
     return text.encode()
 
 
 def style_terminal(term):
     term.set_font(MONO_FONT)
-    term.set_colors(rgba('#dedee8'), rgba('#292b36'), [rgba(c, themed=False) for c in (PALETTE_LIGHT if LIGHT else PALETTE)])
-    term.set_color_cursor(rgba('#df9bc6'))
+    term.set_colors(rgba('#e4e4e7'), rgba('#09090b'), [rgba(c, themed=False) for c in (PALETTE_LIGHT if LIGHT else PALETTE)])
+    term.set_color_cursor(rgba('#fafafa'))
 
 
 def editor_scheme():
-    return GtkSource.StyleSchemeManager.get_default().get_scheme('nocturne-light' if LIGHT else 'nocturne')
+    return GtkSource.StyleSchemeManager.get_default().get_scheme('nocturne-light' if LIGHT else 'nocturne-dark')
 
 def git_head(path):
     """The branch (or short commit) checked out in the repository holding path, read from .git without running git."""
@@ -701,12 +1048,14 @@ def display_path(path):
     return '~' + path[len(home):] if path == home or path.startswith(home + '/') else path
 
 def clean_sessions(value):
-    """Saved tabs: [{'kind', 'name', 'id'}], where 'id' is the agent's own conversation id."""
+    """Saved tabs include each session's last active time for stable ordering after a restart."""
     if not isinstance(value, list):
         return []
     text = lambda v: v if isinstance(v, str) and v else None
     return [{'kind': s['kind'], 'name': text(s.get('name')), 'id': text(s.get('id')),
-             **({'gateway': text(s.get('gateway'))} if text(s.get('gateway')) and s['kind'] != 'shell' else {})}
+             **({'active_at': s['active_at']} if isinstance(s.get('active_at'), (int, float)) and not isinstance(s.get('active_at'), bool) else {}),
+             **({'gateway': text(s.get('gateway'))} if text(s.get('gateway')) and s['kind'] != 'shell' else {}),
+             **({'cwd': text(s.get('cwd'))} if text(s.get('cwd')) else {})}  # A tab that runs outside the project folder.
             for s in value if isinstance(s, dict) and s.get('kind') in AGENTS]
 
 def claude_transcript_exists(session_id):
@@ -775,9 +1124,17 @@ def codex_rollout(path):
                 if not re.search(r'"role":\s*"user"', line):
                     continue
                 payload = json.loads(line).get('payload') or {}
-                text = next((c.get('text') for c in payload.get('content') or [] if isinstance(c, dict) and c.get('text')), '')
-                if text and not text.lstrip().startswith(('#', '<')):
-                    first = text
+                for block in payload.get('content') or []:
+                    text = block.get('text') if isinstance(block, dict) else None
+                    if not isinstance(text, str):
+                        continue
+                    text = text.strip()
+                    # Codex puts an image tag before the user's words in the same message. The prepended
+                    # AGENTS.md and environment messages are context, not conversation titles.
+                    if text and not text.startswith(('# AGENTS.md', '<')):
+                        first = text
+                        break
+                if first:
                     break
     except (OSError, ValueError, AttributeError, TypeError):
         pass
@@ -813,9 +1170,107 @@ def codex_history(project):
     return found
 
 
+def gemini_home():
+    """Gemini CLI's own folder: `.gemini` inside GEMINI_CLI_HOME (the home directory unless that is set)."""
+    return Path(os.environ.get('GEMINI_CLI_HOME') or Path.home()) / '.gemini'
+
+
+def gemini_sessions():
+    """Every conversation file Gemini keeps: <home>/tmp/<project name>/chats/session-<minute>-<first 8 of id>.jsonl.
+    (A sub-agent's file sits one folder deeper, in a folder named after its parent session, so it never matches.)"""
+    return (gemini_home() / 'tmp').glob('*/chats/session-*.jsonl')
+
+
+# What Gemini adds to a conversation besides the user's words: the session and hook context, the directory listing,
+# and (in a 'user' record) the tool results it feeds back, which carry a functionResponse part.
+GEMINI_CONTEXT = re.compile(r'\s*(?:<(?:session_context|hook_context)>|- \*\*Workspace Directories:\*\*)')
+
+
+def gemini_user_text(record):
+    """What the user typed in one of Gemini's 'user' records: `displayContent` when it has it (the content then also holds
+    the hook context and the files an @path pulled in), else the text parts; '' for context and for a tool's result."""
+    parts = record.get('displayContent') if isinstance(record.get('displayContent'), list) else record.get('content')
+    parts = [{'text': parts}] if isinstance(parts, str) else parts
+    texts = []
+    for part in parts or []:
+        if not isinstance(part, dict):
+            continue
+        if 'functionResponse' in part:
+            return ''
+        if isinstance(part.get('text'), str) and part['text'].strip() and not GEMINI_CONTEXT.match(part['text']):
+            texts.append(part['text'].strip())
+    return '\n'.join(texts)
+
+
+def gemini_session(path):
+    """(id, project hash, name) of a Gemini conversation: its summary (a rename writes one too), else the first thing the
+    user said. The name is None before the first message."""
+    ident = digest = summary = first = None
+    try:
+        with path.open(errors='replace') as handle:
+            for line in handle:
+                if ident is None:
+                    meta = json.loads(line)
+                    ident, digest = meta.get('sessionId'), meta.get('projectHash')
+                    summary = meta.get('summary')
+                    continue
+                if line.startswith('{"$set"'):
+                    value = (json.loads(line).get('$set') or {}).get('summary')
+                    summary = value if isinstance(value, str) and value.strip() else summary
+                elif first is None and '"type":"user"' in line:
+                    first = gemini_user_text(json.loads(line)) or None
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    title = summary or first
+    return ident, digest, one_line(title) if title else None
+
+
+def gemini_history(project):
+    """This folder's Gemini conversations: [{kind, id, title, at}]. Gemini names a conversation's folder after the project
+    and tags each file with a hash of the project's path, so the hash tells which files are this folder's."""
+    want = hashlib.sha256(project.encode()).hexdigest()
+    found = []
+    for path in gemini_sessions():
+        try:
+            at = path.stat().st_mtime
+        except OSError:
+            continue
+        key = (str(path), at)
+        if key not in HISTORY_CACHE:
+            HISTORY_CACHE[key] = gemini_session(path)
+        ident, digest, title = HISTORY_CACHE[key]
+        if ident and digest == want and title:
+            found.append({'kind': 'gemini', 'id': ident, 'title': title, 'at': at})
+    return found
+
+
+def gemini_file(ident):
+    """The conversation file of a Gemini session id (its name ends with the id's first 8 characters), or None before the
+    session wrote one."""
+    for path in sorted((gemini_home() / 'tmp').glob(f'*/chats/session-*-{ident[:8]}.jsonl'), key=lambda f: f.stat().st_mtime, reverse=True):
+        try:
+            with path.open(errors='replace') as handle:
+                if json.loads(handle.readline()).get('sessionId') == ident:
+                    return path
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
+def gemini_resumable(ident):
+    """Whether Gemini can resume this session: its file holds something the user said, so `--resume` finds it. A session
+    that never got a message starts again under the same id."""
+    path = gemini_file(ident) if isinstance(ident, str) and re.fullmatch(r'[A-Za-z0-9_-]{8,80}', ident) else None
+    try:
+        with path.open(errors='replace') as handle:
+            return any('"type":"user"' in line and gemini_user_text(json.loads(line)) for line in handle)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
 def agent_history(project):
-    """Claude and Codex conversations started in this folder, newest first."""
-    return sorted(claude_history(project) + codex_history(project), key=lambda item: -item['at'])
+    """Claude, Codex and Gemini conversations started in this folder, newest first."""
+    return sorted(claude_history(project) + codex_history(project) + gemini_history(project), key=lambda item: -item['at'])
 
 
 def ago(stamp):
@@ -840,12 +1295,17 @@ def rename_agent_session(record, name):
     """Rename the agent's own conversation, not just the tab: what `claude --resume` / `codex resume` list.
     Both CLIs keep the last name written, so this appends their own record. Returns a short note for the user."""
     label = AGENTS[record['kind']]['label']
-    if record['kind'] not in ('claude', 'codex') or not name:
+    if record['kind'] not in ('claude', 'codex', 'gemini') or not name:
         return None
     if not record['id']:
         return f'Tab renamed. {label} names its conversation after the first message; Nocturne will pass the name then.'
     try:
-        if record['kind'] == 'claude':
+        if record['kind'] == 'gemini':
+            transcript = gemini_file(record['id'])
+            if transcript is None:
+                return f'Tab renamed. The Gemini conversation starts after the first message and resumes as “{name}”.'
+            append_jsonl(transcript, {'$set': {'summary': name}})  # Gemini's own record for a conversation's name.
+        elif record['kind'] == 'claude':
             transcript = claude_transcript(record['id'])
             if transcript is None:
                 return f'Tab renamed. The Claude conversation starts after the first message and resumes as “{name}”.'
@@ -856,7 +1316,2011 @@ def rename_agent_session(record, name):
             append_jsonl(index, {'id': record['id'], 'thread_name': name, 'updated_at': stamp})
     except OSError as error:
         return f'Tab renamed, but the {label} session could not be renamed: {error.strerror or error}'
-    return f'Renamed the {label} session to “{name}”. It shows under that name in {"claude --resume" if record["kind"] == "claude" else "codex resume"}.'
+    return f'Renamed the {label} session to “{name}”. It shows under that name in {"claude --resume" if record["kind"] == "claude" else "gemini --list-sessions" if record["kind"] == "gemini" else "codex resume"}.'
+
+# ── Chrome extension: a chat panel in Chrome that sends prompts to the agent tabs here ─────────────────────────────
+# The extension (assets/chrome-extension) talks to a native messaging helper that Chrome starts
+# (host/nocturne_bridge_host.py); the helper relays each JSON request to this socket, one line each way.
+BRIDGE_HOST = 'io.nocturne.bridge'
+BRIDGE_EXTENSION_ID = 'edomjpcmipogbpmmhdhekgeglglpddii'  # Fixed by the "key" in the extension's manifest.json.
+BRIDGE_KINDS = ('nocturne', 'claude', 'codex', 'gemini')
+BRIDGE_TAIL = 1_500_000  # Bytes read from the end of a transcript: the panel shows the recent conversation.
+BRIDGE_MESSAGES = 80
+BRIDGE_TEXT = 20000  # Characters kept of one message.
+BRIDGE_REPLY = 600_000  # A reply must stay under Chrome's 1 MB limit for a helper's message.
+BRIDGE_FILES = {}  # (kind, id) -> conversation file, so a poll doesn't glob every Claude project folder.
+BRIDGE_BROWSERS = ('google-chrome', 'google-chrome-beta', 'google-chrome-unstable', 'chromium', 'BraveSoftware/Brave-Browser',
+                   'microsoft-edge', 'vivaldi')
+PASTE = re.compile(r'\x1b\[200~(.*?)(?:\x1b\[201~|$)', re.S)
+KEY_SEQUENCE = re.compile(r'\x1b(?:\[[\d;?]*[ -/]*[@-~]|O.|.)', re.S)  # Arrows, function keys, Alt+key: not prompt text.
+
+
+def bridge_socket():
+    return STORE.parent / 'bridge.sock'
+
+
+def note_typing(term, text):
+    """Count what the user typed into an agent's prompt and hasn't sent yet. The Chrome panel never types into a
+    prompt holding a draft: its message would be added to the draft and sent with it."""
+    if text and not text.strip('\x1b'):  # Esc alone; Esc twice clears the prompt in Claude Code.
+        now = time.monotonic()
+        if len(text) > 1 or now - getattr(term, 'escape_at', -10) < 0.8:
+            term.typed = 0
+        term.escape_at = now
+        return
+    count = getattr(term, 'typed', 0)
+    for pasted in PASTE.findall(text):
+        count += len(pasted.strip())
+    for char in KEY_SEQUENCE.sub('', PASTE.sub('', text)):
+        if char in '\r\x03\x15':  # Enter sends; Ctrl+C and Ctrl+U clear the prompt.
+            count = 0
+        elif char in '\x7f\x08':
+            count = max(0, count - 1)
+        elif char >= ' ':
+            count += 1
+    term.typed = count
+
+
+def bridge_file(kind, ident):
+    """The conversation file behind an agent tab, or None before its first message."""
+    if not isinstance(ident, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', ident):
+        return None
+    known = BRIDGE_FILES.get((kind, ident))
+    if known is not None and known.is_file():
+        return known
+    if kind == 'claude':
+        found = claude_transcript(ident)
+    elif kind == 'codex':
+        root = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))) / 'sessions'
+        found = next(iter(sorted(root.glob(f'*/*/*/rollout-*{ident}.jsonl'))), None)
+    elif kind == 'gemini':
+        found = gemini_file(ident)
+    else:
+        found = cli_dir() / 'agent-sessions' / f'{ident}.json'
+        found = found if found.is_file() else None
+    if found is not None:
+        BRIDGE_FILES[(kind, ident)] = found
+    return found
+
+
+def followed_session(term, root):
+    """The conversation id a tab's CLI moved to, or None. Claude's and Gemini's /clear and Codex's /new start a new
+    conversation file under a new id, and the hooks write that id to cli/sessions/<term id> (remember_session()); the
+    tab follows it, so the chat, the phone and a resume read the conversation that is on screen, not the cleared one."""
+    try:
+        path = root / 'sessions' / term.term_id
+        mark = json.loads(path.read_text())
+        at = path.stat().st_mtime
+    except (OSError, ValueError, AttributeError):
+        return None
+    ident = mark.get('id') if isinstance(mark, dict) else None
+    if (not isinstance(ident, str) or ident == term.session.get('id') or mark.get('cli') != term.kind
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', ident) or at < getattr(term, 'spawned_at', 0) - 1):
+        return None
+    return ident
+
+
+def tail_lines(path, size=BRIDGE_TAIL):
+    with open(path, 'rb') as handle:
+        handle.seek(0, os.SEEK_END)
+        end = handle.tell()
+        handle.seek(max(0, end - size))
+        data = handle.read()
+    lines = data.decode('utf-8', 'replace').splitlines()
+    return lines[1:] if end > size else lines  # The first line read from the middle of the file is a partial one.
+
+
+def tool_summary(name, arguments):
+    """One line for a tool call in the panel: its name and what it ran or touched."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = {}
+    detail = ''
+    if isinstance(arguments, dict):
+        for key in ('description', 'command', 'cmd', 'file_path', 'path', 'pattern', 'url', 'query'):
+            value = arguments.get(key)
+            if isinstance(value, list):
+                value = ' '.join(map(str, value))
+            if isinstance(value, str) and value.strip():
+                detail = value
+                break
+    return one_line(f'{name or "tool"} {detail}'.strip(), 120)
+
+
+def tool_call(name, arguments):
+    """The parts of a tool call the desktop chat draws: {'name', 'title' (the CLI's own one-line description, if it gave
+    one), 'detail' (what it ran or touched: the command, path, pattern or url)}."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = {}
+    arguments = arguments if isinstance(arguments, dict) else {}
+
+    def first(*keys):
+        for key in keys:
+            value = arguments.get(key)
+            if isinstance(value, list):
+                value = ' '.join(map(str, value))
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ''
+    detail = first('command', 'cmd', 'file_path', 'path', 'pattern', 'url', 'query')
+    wrapped = re.match(r'^(?:\S*/)?(?:ba|z)?sh -l?c (.+)$', detail, re.S)  # Codex runs `bash -lc <command>`.
+    if wrapped:
+        detail = wrapped.group(1).strip().strip('\'"')
+    return {'name': name or 'tool', 'title': first('description'), 'detail': detail[:2000]}
+
+
+def edit_diff(old, new, context=2):
+    """A diff of two texts as lines prefixed '+', '-' or ' ' (what the CLI shows for an edit): the changed lines with
+    `context` unchanged lines around them, '@@' between far-apart hunks."""
+    before, after = (old or '').split('\n'), (new or '').split('\n')
+    rows = []
+    for group in difflib.SequenceMatcher(None, before, after, autojunk=False).get_grouped_opcodes(context):
+        rows += ['@@'] if rows else []
+        for tag, a1, a2, b1, b2 in group:
+            if tag == 'equal':
+                rows += [' ' + t for t in before[a1:a2]]
+            else:
+                rows += ['-' + t for t in before[a1:a2]] + ['+' + t for t in after[b1:b2]]
+    return rows
+
+
+def patch_diff(patch):
+    """The body of a Codex apply_patch input as diff lines: its +, - and context lines and its @@ markers."""
+    rows = []
+    for line in patch.split('\n'):
+        if line.startswith('***') or line.startswith('diff ') or line.startswith('index '):
+            continue
+        if line.startswith('@@'):
+            rows.append('@@')
+        elif line[:1] in ('+', '-', ' '):
+            rows.append(line)
+    return rows
+
+
+def write_code(name, args):
+    """What a file-writing tool call did, for the desktop chat: {'path', 'text', 'verb', 'diff', 'added', 'removed'} or
+    None. Claude's Write / Edit / MultiEdit, Gemini's write_file / replace and Codex's apply_patch (its input is the patch
+    text). `diff` is the change as the CLI shows it: lines prefixed '+', '-' or ' ', '@@' between hunks."""
+    name = name or ''
+
+    def done(path, text, verb, rows):
+        return {'path': path, 'text': text[:BRIDGE_TEXT], 'verb': verb, 'diff': '\n'.join(rows)[:BRIDGE_TEXT],
+                'added': sum(r.startswith('+') for r in rows), 'removed': sum(r.startswith('-') for r in rows)}
+    if isinstance(args, str) and name == 'apply_patch':
+        found = re.search(r'^\*\*\* (?:Add|Update|Delete) File: (.+)$', args, re.M)
+        return done(found.group(1).strip() if found else '', args, 'Patched', patch_diff(args)) if args.strip() else None
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if not isinstance(args, dict):
+        return None
+    if name in ('Write', 'write_file', 'WriteFile'):
+        text, verb = args.get('content'), 'Wrote'
+        rows = ['+' + t for t in text.split('\n')] if isinstance(text, str) else []
+    elif name in ('Edit', 'replace'):
+        text, verb = args.get('new_string'), 'Edited'
+        rows = edit_diff(args.get('old_string'), text) if isinstance(text, str) else []
+    elif name == 'MultiEdit':
+        edits = [e for e in args.get('edits') or [] if isinstance(e, dict)]
+        text = '\n\n'.join(e.get('new_string') or '' for e in edits)
+        verb, rows = 'Edited', []
+        for edit in edits:
+            rows += (['@@'] if rows else []) + edit_diff(edit.get('old_string'), edit.get('new_string') or '')
+    else:
+        return None
+    path = args.get('file_path') or args.get('path') or ''
+    if not isinstance(text, str) or not text.strip() or not isinstance(path, str):
+        return None
+    return done(path, text, verb, rows)
+
+
+PASTED_TAG = re.compile(r'</?pasted_content\b[^>]*>')
+
+
+def conversation_messages(kind, path, lines=None, keep=BRIDGE_MESSAGES, budget=BRIDGE_REPLY, writes=False, marks=None):
+    """An agent conversation as the Chrome panel shows it: [{role: user | assistant | tool, text}], oldest first.
+    Only the CLIs' own files are read; what they add around the user's words (reminders, AGENTS.md) is left out.
+    `lines` reads those transcript lines instead of the file's tail; `keep` / `budget` None keep every message.
+    `writes` (the desktop chat): a tool call that wrote a file also carries `code`, what it wrote (see write_code()).
+    `marks` (a list, Claude and Codex files): gets (line index, message index) for every user prompt, so a reader can
+    start again from the last one (see chat_history())."""
+    found = []
+    at = [0]  # The line being read.
+
+    def add(role, text, **extra):
+        text = (text or '').strip() if isinstance(text, str) else ''
+        if not text:
+            return
+        if role == 'assistant' and found and found[-1]['role'] == 'assistant':
+            found[-1]['text'] = (found[-1]['text'] + '\n\n' + text)[:BRIDGE_TEXT]
+        else:
+            found.append({'role': role, 'text': text[:BRIDGE_TEXT], **extra})
+
+    calls = {}  # Tool call id -> its message, so the result that follows can be attached (the desktop chat shows what the CLI printed).
+
+    def tool(name, arguments, shown=None, ident=None):
+        code = write_code(name, arguments) if writes else None
+        extra = {'call': tool_call(shown or name, arguments)} if writes else {}
+        add('tool', tool_summary(shown or name, arguments), **({'code': code} if code else {}), **extra)
+        if writes and ident and found and found[-1]['role'] == 'tool':
+            calls[ident] = found[-1]
+
+    def result(ident, content, error=False):
+        message = calls.get(ident) if writes else None
+        text = result_text(content)
+        if message is not None and text:
+            message['result'], message['error'] = text, bool(error)
+
+    def prompt(text):
+        if isinstance(text, str):
+            text = PASTED_TAG.sub('', text)  # Claude Code wraps a long paste in <pasted_content id=…>…</pasted_content id=…>.
+        if isinstance(text, str) and not text.lstrip().startswith(('<', '# AGENTS.md')):
+            before = len(found)
+            add('user', text)
+            if marks is not None and len(found) > before:
+                marks.append((at[0], len(found) - 1))
+
+    def texts(content):
+        if isinstance(content, str):
+            return [content]
+        return [c['text'] for c in content or [] if isinstance(c, dict) and c.get('type') in (None, 'text', 'input_text', 'output_text')
+                and isinstance(c.get('text'), str)]
+
+    if kind == 'gemini':
+        # A message is written again each time one of its tool calls finishes, so the last record of an id counts.
+        records = {}
+        for line in tail_lines(path) if lines is None else lines:
+            if '"type"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and isinstance(record.get('id'), str) and record.get('type') in ('user', 'gemini'):
+                records[record['id']] = record
+        for record in records.values():
+            if record['type'] == 'user':
+                add('user', gemini_user_text(record))
+                continue
+            add('assistant', '\n\n'.join(texts(record.get('content'))))
+            for call in record.get('toolCalls') or []:
+                if isinstance(call, dict):
+                    tool(call.get('name'), call.get('args'), call.get('displayName'), call.get('id'))
+                    if isinstance(call.get('resultDisplay'), str):
+                        result(call.get('id'), call['resultDisplay'], call.get('status') == 'error')
+    elif kind == 'nocturne':
+        saved = json.loads(path.read_text())
+        for message in saved.get('messages') or [] if isinstance(saved, dict) else []:
+            if not isinstance(message, dict):
+                continue
+            if message.get('role') == 'user':
+                for text in texts(message.get('content')):
+                    prompt(text)
+            elif message.get('role') == 'assistant':
+                add('assistant', '\n\n'.join(texts(message.get('content'))))
+                for call in message.get('tool_calls') or []:
+                    function = call.get('function') if isinstance(call, dict) else None
+                    if isinstance(function, dict):
+                        tool(function.get('name'), function.get('arguments'))
+    else:
+        for at[0], line in enumerate(tail_lines(path) if lines is None else lines):
+            if kind == 'claude' and not re.search(r'"type":\s*"(?:user|assistant)"', line) and '"queued_command"' not in line:
+                continue
+            if kind == 'codex' and '"response_item"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if kind == 'claude' and record.get('type') == 'attachment':
+                # A message typed while a turn runs is not a `user` record: Claude Code files it as a queued_command
+                # when it reads it (between tool calls), so the conversation would lose every follow-up.
+                queued = record.get('attachment')
+                origin = queued.get('origin') if isinstance(queued, dict) else None
+                if (isinstance(queued, dict) and queued.get('type') == 'queued_command' and queued.get('commandMode') == 'prompt'
+                        and (not isinstance(origin, dict) or origin.get('kind') == 'human')):
+                    for text in texts(queued.get('prompt')):
+                        prompt(text)
+                continue
+            if kind == 'claude':
+                message = record.get('message')
+                if record.get('isMeta') or record.get('isSidechain') or not isinstance(message, dict):
+                    continue
+                content = message.get('content')
+                if record.get('type') == 'user':
+                    for text in texts(content):
+                        prompt(text)
+                    for block in content if isinstance(content, list) else []:
+                        if isinstance(block, dict) and block.get('type') == 'tool_result':
+                            result(block.get('tool_use_id'), block.get('content'), block.get('is_error'))
+                elif record.get('type') == 'assistant' and isinstance(content, list):
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get('type') == 'text':
+                            add('assistant', block.get('text'))
+                        elif block.get('type') == 'tool_use':
+                            tool(block.get('name'), block.get('input'), ident=block.get('id'))
+                continue
+            payload = record.get('payload')
+            if record.get('type') != 'response_item' or not isinstance(payload, dict):
+                continue
+            if payload.get('type') == 'message' and payload.get('role') == 'user':
+                for text in texts(payload.get('content')):
+                    prompt(text)
+            elif payload.get('type') == 'message' and payload.get('role') == 'assistant':
+                add('assistant', '\n\n'.join(texts(payload.get('content'))))
+            elif payload.get('type') in ('function_call', 'custom_tool_call', 'local_shell_call'):
+                tool(payload.get('name') or 'shell', payload.get('arguments') or payload.get('input') or payload.get('action'),
+                     ident=payload.get('call_id'))
+            elif payload.get('type') in ('function_call_output', 'custom_tool_call_output'):
+                output = payload.get('output')
+                if isinstance(output, str) and output.lstrip().startswith('{'):
+                    try:
+                        output = json.loads(output).get('output', output)
+                    except (ValueError, AttributeError):
+                        pass
+                result(payload.get('call_id'), output)
+    return trim_messages(found, keep, budget)
+
+
+def chat_history(kind, path, state=None):
+    """The whole conversation for the desktop chat, as (messages, state): the CLI keeps all of it until /clear or /new, so
+    the chat does. The file is read once; the next read starts at the last user prompt of the previous one (a tool's result
+    is filed after its call, always within the turn) and `state` carries what came before it. Gemini and Nocturne Agent
+    rewrite messages in place, so they are read again."""
+    if kind in ('gemini', 'nocturne'):
+        return conversation_messages(kind, path, keep=None, budget=None, writes=True), None
+    with open(path, 'rb') as handle:
+        handle.seek(0, os.SEEK_END)
+        end = handle.tell()
+        grown = state is not None and state['path'] == str(path) and state['size'] <= end
+        start = state['turn'] if grown else 0
+        handle.seek(start)
+        data = handle.read(end - start)
+    raw = data[:data.rfind(b'\n') + 1].split(b'\n')[:-1]  # Whole lines only: one still being written is read next time.
+    marks = []
+    tail = conversation_messages(kind, path, [line.decode('utf-8', 'replace') for line in raw], keep=None, budget=None, writes=True, marks=marks)
+    head, turn = (list(state['head']) if grown else []), start
+    if marks:
+        line, index = marks[-1]
+        head, tail = head + tail[:index], tail[index:]
+        turn = start + sum(len(r) + 1 for r in raw[:line])
+    return head + tail, {'path': str(path), 'size': end, 'turn': turn, 'head': head}
+
+
+def result_text(content):
+    """What a tool printed, from a tool result's content: a string, or a list of text blocks."""
+    if isinstance(content, list):
+        content = '\n'.join(c.get('text', '') for c in content if isinstance(c, dict) and isinstance(c.get('text'), str))
+    return content.strip()[:TOOL_RESULT_CHARS] if isinstance(content, str) else ''
+
+
+def trim_messages(found, keep, budget):
+    """The newest messages: at most `keep` of them, under `budget` characters (None: no limit)."""
+    if keep is not None:
+        found = found[-keep:]
+    if budget is not None:
+        total = sum(len(m['text']) for m in found)
+        while len(found) > 1 and total > budget:
+            total -= len(found.pop(0)['text'])
+    return found
+
+
+def bridge_manifest(host):
+    """Chrome's native messaging manifest for the helper: only Nocturne's extension may start it."""
+    return {'name': BRIDGE_HOST, 'description': 'Nocturne Terminal: chat with agent tabs from Chrome', 'path': str(host),
+            'type': 'stdio', 'allowed_origins': [f'chrome-extension://{BRIDGE_EXTENSION_ID}/']}
+
+
+def install_bridge_manifests(host, config=None):
+    """Register the helper with every Chromium browser that has a profile folder. Returns the manifests written."""
+    config = Path(config or os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+    written = []
+    for browser in BRIDGE_BROWSERS:
+        if not (config / browser).is_dir():
+            continue
+        target = config / browser / 'NativeMessagingHosts' / f'{BRIDGE_HOST}.json'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(bridge_manifest(host), indent=2) + '\n')
+        written.append(target)
+    return written
+
+
+class ChromeBridge:
+    """The local socket the Chrome extension's helper connects to (mode 0600, beside STORE). Requests are read on
+    threads; tabs are only touched on the GTK main loop, and conversation files are read in the background."""
+
+    def __init__(self, window, path=None):
+        self.window = window
+        self.path = Path(path or bridge_socket())
+        self.server = None
+        self.closed = False
+        self.clients = set()
+
+    def start(self):
+        import socket
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.3)
+            try:
+                probe.connect(str(self.path))
+                log('bridge', 'another Nocturne already answers the Chrome extension')
+                return False
+            except OSError:
+                self.path.unlink(missing_ok=True)  # Left behind by a Nocturne that crashed.
+            finally:
+                probe.close()
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        mask = os.umask(0o177)
+        try:
+            server.bind(str(self.path))
+        finally:
+            os.umask(mask)
+        server.listen(8)
+        self.server = server
+        threading.Thread(target=self.accept, daemon=True).start()
+        return True
+
+    def stop(self):
+        self.closed = True
+        if self.server is None:
+            return
+        for client in list(self.clients):
+            try:
+                client.close()
+            except OSError:
+                pass
+        try:
+            self.server.close()
+        except OSError:
+            pass
+        self.server = None
+        self.path.unlink(missing_ok=True)
+
+    def accept(self):
+        while not self.closed:
+            try:
+                client, _ = self.server.accept()
+            except (OSError, AttributeError):
+                return
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    def serve(self, client):
+        lock = threading.Lock()
+        self.clients.add(client)
+
+        def reply(request_id, data):
+            line = json.dumps(dict(data, id=request_id), ensure_ascii=False) + '\n'
+            with lock:
+                try:
+                    client.sendall(line.encode())
+                except OSError:
+                    pass
+        try:
+            with client.makefile('r', encoding='utf-8', errors='replace') as reader:
+                for line in reader:
+                    try:
+                        request = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(request, dict):
+                        answer = lambda data, ident=request.get('id'): reply(ident, data)
+                        GLib.idle_add(lambda r=request, a=answer: self.handle(r, a) and False)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.clients.discard(client)
+            client.close()
+
+    def handle(self, request, reply):
+        op = request.get('op')
+        try:
+            if op == 'hello':
+                reply({'app': 'nocturne', 'version': 1})
+            elif op == 'tabs':
+                reply({'tabs': [self.describe(workspace, term) for workspace, term in self.agent_tabs()]})
+            elif op == 'history':
+                self.history(request, reply)
+            elif op == 'send':
+                reply(self.send(request))
+            else:
+                reply({'error': f'Nocturne does not know “{one_line(op, 40)}”. Update the extension and Nocturne together.'})
+        except Exception as error:  # A bad request must not take the window down.
+            log('error', f'Chrome bridge request failed: {error!r}')
+            reply({'error': 'Nocturne could not do that. See ~/.local/state/nocturne/nocturne.log.'})
+
+    def agent_tabs(self):
+        if self.closed or not hasattr(self.window, 'scratch'):
+            return []
+        return [(workspace, term) for workspace in self.window.all_workspaces() for term in workspace.terminals()
+                if term.kind in BRIDGE_KINDS and not term.transient]
+
+    @staticmethod
+    def tab_id(term):
+        if not getattr(term, 'bridge_id', None):
+            term.bridge_id = uuid.uuid4().hex[:12]  # Stays the same while the tab is paused and resumed.
+        return term.bridge_id
+
+    def find(self, ident):
+        return next((term for _, term in self.agent_tabs() if self.tab_id(term) == ident), None)
+
+    def describe(self, workspace, term):
+        return {'id': self.tab_id(term), 'name': term.page.tab_title.get_text(), 'kind': term.kind,
+                'label': AGENTS[term.kind]['label'], 'project': workspace.project['name'],
+                'paused': bool(term.deferred), 'busy': self.busy(term)}
+
+    @staticmethod
+    def busy(term, last=None):
+        """Working on a prompt sent from Chrome: no turn ended since, and no final answer written for a while."""
+        sent = getattr(term, 'bridge_sent_at', None)
+        if not sent or (getattr(term, 'turn_end_at', None) or 0) >= sent or time.time() - sent > 1800:
+            return False
+        # A turn without a marker (Codex before its hooks are trusted) ends once an answer written after the send went quiet.
+        return not (last and last.get('role') == 'assistant' and last.get('at', 0) > sent and time.time() - last['at'] > 120)
+
+    def history(self, request, reply):
+        term = self.find(request.get('tab'))
+        if term is None:
+            reply({'error': 'That tab was closed in Nocturne.', 'closed': True})
+            return
+        kind, ident, known = term.kind, term.session.get('id'), request.get('version')
+
+        def read():
+            path = bridge_file(kind, ident)
+            if path is None:
+                return {'version': None, 'messages': []}
+            info = path.stat()
+            version = f'{info.st_size}:{info.st_mtime_ns}'
+            if version == known:
+                return {'version': version, 'unchanged': True, 'at': info.st_mtime}
+            messages = conversation_messages(kind, path)
+            return {'version': version, 'messages': messages, 'at': info.st_mtime,
+                    'last': messages[-1]['role'] if messages else None}
+
+        def done(result, error):
+            if error is not None:
+                reply({'error': 'Nocturne could not read this conversation.'})
+                return
+            last = {'role': result.pop('last', None) or getattr(term, 'bridge_last', None), 'at': result.get('at', 0)}
+            term.bridge_last = last['role']
+            reply(dict(result, busy=self.busy(term, last) or bool(getattr(term, 'bridge_pending', None)),
+                       paused=bool(term.deferred)))
+        in_background(read, done)
+
+    def send(self, request, source='Chrome', images=()):
+        """`images`: saved image files (from the phone) pasted as paths before the text, so the CLI attaches them."""
+        term, text = self.find(request.get('tab')), request.get('text')
+        if term is None:
+            return {'error': 'That tab was closed in Nocturne. Pick another one.', 'closed': True}
+        if images and text in (None, ''):
+            text = ''
+        elif not isinstance(text, str) or not text.strip():
+            return {'error': 'Type a message first.'}
+        if getattr(term, 'bridge_pending', None):
+            return {'error': 'The last message is still waiting for this tab to start.'}
+        if getattr(term, 'typed', 0):
+            return {'error': "This tab has unsent text typed in Nocturne. Send or clear it there first, so your message isn't added to it."}
+        text = text.replace('\r\n', '\n').replace('\r', '\n').strip()
+        typed_at = getattr(term, 'input_at', None)
+        idle = not typed_at or (getattr(term, 'turn_end_at', None) or 0) >= typed_at  # No turn running before this message.
+        term.bridge_sent_at = term.input_at = time.time()
+        log('bridge', f'prompt from {source} for a {term.kind} tab')
+        if term.deferred or not term.ready:
+            self.deliver_later(term, text, images)
+            return {'ok': True, 'starting': True}
+        self.type_prompt(term, text, images, confirm=idle)
+        return {'ok': True}
+
+    def deliver_later(self, term, text, images=()):
+        """Start a paused or restored tab and type the message once its program is up and quiet."""
+        term.bridge_pending, term.bridge_images, term.bridge_started = text, list(images), time.time()
+        if term.deferred:
+            term.workspace.start_term(term)  # A paused or restored tab resumes its conversation first.
+        GLib.timeout_add(250, self.deliver_when_ready, term)
+
+    def deliver_when_ready(self, term):
+        text = getattr(term, 'bridge_pending', None)
+        if text is None or term.page.get_parent() is None:
+            return False
+        now, output = time.time(), getattr(term, 'output_at', 0)
+        if term.ready and now - term.bridge_started > 3 and output > term.bridge_started and now - output > 1.5:
+            term.bridge_pending = None
+            self.type_prompt(term, text, getattr(term, 'bridge_images', ()), confirm=True)
+            return False
+        if now - term.bridge_started > 90:
+            term.bridge_pending = None
+            self.window.notify('A message from Chrome or the phone was not sent: its tab did not start.', 15)
+            return False
+        return True
+
+    def type_prompt(self, term, text, images=(), confirm=False):
+        """Type the user's own message into the agent's prompt and press Enter, as typing it in Nocturne does.
+        Bracketed paste keeps its line breaks inside the one message. Each image is pasted first as its own path, alone,
+        which is how Claude Code, Codex and Gemini recognize an image to attach; then the text, then Enter.
+        `confirm` (no turn was running): check that the prompt went in, see resubmit()."""
+        term.typed = 0
+        steps = [piece for path in images for piece in (str(path), ' ')] + ([text] if text else [])
+
+        def step():
+            if not term.ready or term.page.get_parent() is None:
+                return False
+            if steps:
+                term.paste_text(steps.pop(0))  # A path alone, then a space on its own, so the path stays recognizable.
+                GLib.timeout_add(150, step)
+                return False
+            sent = time.time()
+            term.feed_child(b'\r')
+            term.typed = 0
+            if confirm and self.reports_prompts(term) and not local_command(text):
+                GLib.timeout_add(SUBMIT_CHECK, self.resubmit, term, sent, SUBMIT_TRIES)
+            return False
+        step()
+
+    @staticmethod
+    def reports_prompts(term):
+        """Whether the tab's CLI runs Nocturne's prompt hook, which leaves cli/prompts/<term id> when a prompt goes in."""
+        return term.kind == 'claude' or (term.kind == 'codex' and codex_hooks_trusted() is True) \
+            or (term.kind == 'gemini' and gemini_extension_linked())
+
+    def resubmit(self, term, sent, tries):
+        """Press Enter again when the message didn't go in. Claude Code keeps what is typed while it starts in its
+        prompt but drops the Enter, so the message waited there until the next one was sent (the user had to send
+        twice). Never while an approval or password prompt shows, or once the user types in the tab."""
+        if term.page.get_parent() is None or term.deferred or not term.ready or getattr(term, 'typed', 0):
+            return False
+        try:
+            if (cli_dir() / 'prompts' / term.term_id).stat().st_mtime >= sent - 0.5:
+                return False
+        except OSError:
+            pass
+        if screen_alert(PhoneBridge.lines(term, 40)):
+            return False
+        log('bridge', 'the message was not submitted yet; pressing Enter again')
+        term.feed_child(b'\r')
+        term.typed = 0
+        if tries > 1:
+            GLib.timeout_add(SUBMIT_CHECK, self.resubmit, term, sent, tries - 1)
+        return False
+
+
+LOCAL_COMMANDS = {'clear', 'new', 'model', 'effort', 'compact', 'resume', 'help', 'config', 'status', 'cost', 'exit', 'quit',
+                  'login', 'logout', 'mcp', 'agents', 'permissions', 'doctor', 'context', 'usage', 'theme', 'vim', 'hooks',
+                  'rename', 'export', 'copy'}  # Commands the CLI runs itself: they never reach the prompt hook.
+
+
+def local_command(text):
+    """Whether a message is one of the CLI's own commands (`/clear`, `/resume`…). The prompt hook never sees those, so a
+    missing marker doesn't mean the Enter was lost, and pressing Enter again could pick an item in the menu it opened."""
+    found = re.match(r'\s*/([a-z][a-z-]*)(?:\s|$)', text or '')
+    return bool(found) and found.group(1) in LOCAL_COMMANDS and '\n' not in text.strip()
+
+
+SUBMIT_CHECK = 2500  # ms after Enter to check that a message typed from Chrome or the phone went in.
+SUBMIT_TRIES = 3  # Enter is pressed again at most this many times.
+PHONE_PORT = 47321
+PHONE_KINDS = ('nocturne', 'claude', 'codex', 'gemini', 'shell')  # Mirrored on the phone: agents and shells, never transient tabs.
+# Claude Code's full-screen view keeps the conversation inside Claude and redraws it on scroll, so the terminal
+# only ever holds one screen and the phone couldn't mirror the history the desktop shows. In classic mode Claude
+# writes it all into the terminal's scrollback (tested with Claude Code 2.1.339). The user chose classic mode.
+CLAUDE_CLASSIC = {'CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN': '1'}
+# Every turn re-reads the whole conversation from the prompt cache, so a long session multiplies its own cost. Claude
+# compacts itself at this percentage of its window instead of near the end (the user asked for an automation that
+# saves tokens). A value already in the environment wins, so it can still be changed.
+CLAUDE_SAVING = {'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE': '60'}
+PHONE_LINES = 20000  # Terminal lines mirrored for the tab shown on the phone: all an agent tab keeps (its scrollback).
+PHONE_PAGE = 1500  # Lines per answer the phone doesn't have yet: the newest first, older ones a page per poll.
+PHONE_FILL = 2000  # Rows read per poll while a long history fills Nocturne's cache, so reading never blocks the UI.
+# Codex's TUI runs inline, not in the alternate screen, so its history reaches the scrollback like Claude's (the
+# phone showed only Codex's last screen; the user wants Codex and Claude to look and work the same everywhere).
+CODEX_CLASSIC = ['--no-alt-screen']
+# The first row of the banner each CLI draws when a session starts, resumes or is cleared (Claude's and Gemini's /clear, Codex's /new).
+AGENT_BANNERS = {'claude': re.compile(r'\s*[▐▌▛▜▙▟▝▘▗▖█▀▄]+\s+Claude Code v\d'),
+                 'codex': re.compile(r'[\s│╭]*>_ OpenAI Codex \(v\d'),
+                 'gemini': re.compile(r'[\s▐▌▛▜▙▟▝▘▗▖█▀▄]*Gemini CLI v\d')}  # Gemini's /clear redraws its banner like Claude's.
+PHONE_LEGACY_LINES = 300  # What an app without diff support gets: the last lines, whole, every time.
+PHONE_SKEW = 120  # Seconds a request's clock may differ from this machine's; older requests are replays.
+PHONE_BODY = 12_000_000  # Largest request accepted: an image from the phone, sealed.
+PHONE_IMAGE_MAX = 8_000_000  # Largest image, decoded.
+PHONE_IMAGE_DAYS = 7  # Images from the phone are kept this long for the CLI to read, then deleted.
+PHONE_IMAGE_TYPES = ((b'\xff\xd8\xff', 'jpg'), (b'\x89PNG\r\n\x1a\n', 'png'), (b'GIF8', 'gif'), (b'RIFF', 'webp'))
+PHONE_WAIT = 10  # Seconds a request may wait for the GTK main loop.
+PHONE_KEYS = {**{str(d): str(d).encode() for d in range(1, 10)}, 'y': b'y', 'n': b'n', 'a': b'a', 'p': b'p',
+              'enter': b'\r', 'esc': b'\x1b', 'ctrl-c': b'\x03', 'up': b'\x1b[A', 'down': b'\x1b[B', 'tab': b'\t', 'left': b'\x1b[D', 'right': b'\x1b[C'}
+SUDO_PROMPT = re.compile(r'(?i)(\[sudo\] password for [^\n]*|^password|^\S+@\S+\'s password|password for [^\n]*|passphrase for [^\n]*):\s*$')
+CHOICE_LINE = re.compile(r'^\s*([❯›>▶→●])?\s*(\d{1,2})[.)]\s+(\S.*?)\s*$')  # Gemini's radio lists mark the selection with ●.
+MENU_LINE = re.compile(r'^(\s*)([❯›▶→])\s+(\S.*?)\s*$')  # The selected row of an unnumbered arrow menu.
+CHOICE_KEY = re.compile(r'\((esc|[a-z])\)\s*$', re.I)
+FRAME_CHARS = '│┃║╭╮╰╯─━═┌┐└┘|'
+CHOICE_DETAIL = 4  # Description lines allowed under one option of a choice.
+# The footer of a menu or question screen: Claude's "Enter to select · ↑/↓ to navigate · Esc to cancel", Codex's
+# "enter to submit answer", "Press enter to confirm or esc to go back".
+QUESTION_HINT = re.compile(r'(?i)\b(?:enter|return)\s+to\s+\w|⏎\s+to\s+\w|↑\s*/?\s*↓|\besc\s+to\s+(?:cancel|exit|go back|close)')
+KEY_GAP = 70  # ms between keys typed for one answer, so the CLI reads each arrow on its own.
+
+
+PHONE_HISTORY_TAIL = 16_000_000  # Bytes of a transcript read the first time: tool output makes them large.
+PHONE_MESSAGES = 1000  # Messages kept for the phone's chat (tool calls count), so scrolling up shows the conversation.
+PHONE_HISTORY_CHARS = 1_500_000
+PHONE_HISTORY = {}  # (kind, path) -> {'end', 'size', 'messages', 'first', 'gen'}: what was read, so only new lines are read next.
+
+
+def phone_conversation(kind, path):
+    """An agent conversation for the phone, kept between reads: the first read takes the last PHONE_HISTORY_TAIL bytes,
+    later ones only the lines appended since (whole lines; one still being written is read next time). `first` is the
+    absolute index of messages[0], so the phone can be sent only what changed; `gen` changes when it was read afresh."""
+    key = (kind, str(path))
+    cached = PHONE_HISTORY.get(key)
+    with open(path, 'rb') as handle:
+        handle.seek(0, os.SEEK_END)
+        end = handle.tell()
+        grown = kind not in ('nocturne', 'gemini') and cached is not None and cached['size'] <= end  # Gemini rewrites messages in place.
+        start = cached['end'] if grown else 0 if kind == 'nocturne' else max(0, end - PHONE_HISTORY_TAIL)
+        handle.seek(start)
+        data = handle.read(end - start)
+    if kind in ('nocturne', 'gemini'):  # Messages that change as they go: read again.
+        if kind == 'gemini':
+            lines = data.decode('utf-8', 'replace').splitlines()
+            messages = conversation_messages(kind, path, lines[1:] if start > 0 else lines, keep=PHONE_MESSAGES, budget=PHONE_HISTORY_CHARS)
+        else:
+            messages = conversation_messages(kind, path, keep=PHONE_MESSAGES, budget=PHONE_HISTORY_CHARS)
+        if cached and cached['messages'] == messages[:len(cached['messages'])] and messages:
+            entry = dict(cached, messages=messages)  # Same conversation, more of it.
+        else:
+            entry = {'first': 0, 'gen': secrets.token_hex(4), 'messages': messages}
+        entry.update(end=end, size=end)
+        PHONE_HISTORY[key] = entry
+        return entry
+    cut = data.rfind(b'\n') + 1
+    lines = data[:cut].decode('utf-8', 'replace').splitlines()
+    if not grown and start > 0:
+        lines = lines[1:]  # Read from the middle of the file: the first line is a partial one.
+    new = conversation_messages(kind, path, lines, keep=None, budget=None)
+    if grown:
+        messages, first = list(cached['messages']), cached['first']
+        if new and messages and new[0]['role'] == 'assistant' and messages[-1]['role'] == 'assistant':
+            messages[-1] = {'role': 'assistant', 'text': (messages[-1]['text'] + '\n\n' + new.pop(0)['text'])[:BRIDGE_TEXT]}
+        messages += new
+        gen = cached['gen']
+    else:
+        messages, first, gen = new, 0, secrets.token_hex(4)
+    kept = trim_messages(messages, PHONE_MESSAGES, PHONE_HISTORY_CHARS)
+    entry = {'end': start + cut, 'size': end, 'messages': kept, 'first': first + len(messages) - len(kept), 'gen': gen}
+    if len(PHONE_HISTORY) > 30:
+        PHONE_HISTORY.clear()
+    PHONE_HISTORY[key] = entry
+    return entry
+
+
+def html_rows(text):
+    """VTE's HTML export (Vte.Format.HTML) as rows of [text, color, bold] runs: the terminal's own colors, for the
+    phone's screen view, which the user found hard to read in black and white."""
+    import html.parser
+    rows, style = [[]], []
+
+    class Reader(html.parser.HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag in ('font', 'b', 'span', 'u', 'i'):
+                style.append((tag, (dict(attrs).get('color') or '').lower()))
+
+        def handle_endtag(self, tag):
+            for i in range(len(style) - 1, -1, -1):
+                if style[i][0] == tag:
+                    del style[i:]
+                    break
+
+        def handle_data(self, data):
+            color = next((c for t, c in reversed(style) if t == 'font' and re.fullmatch(r'#[0-9a-f]{6}', c)), '')
+            bold = any(t == 'b' for t, _ in style)
+            for i, part in enumerate(data.split('\n')):
+                if i:
+                    rows.append([])
+                if part:
+                    rows[-1].append([part, color, bold])
+
+    Reader(convert_charrefs=True).feed(text or '')
+    return rows
+
+
+def styled_row(runs):
+    """One terminal row from html_rows() as the phone gets it: its text without trailing spaces, and its colored
+    runs as [length, color, 1 if bold] (lengths, not text again, to keep answers small), or None for a plain row."""
+    text = ''.join(run[0] for run in runs).rstrip()
+    kept, left = [], len(text)
+    for part, color, bold in runs:
+        size = min(len(part), left)
+        left -= size
+        if size:
+            kept.append([size, color, 1 if bold else 0])
+    return text, (kept if any(color or bold for _, color, bold in kept) else None)
+
+
+def phone_styled(rows):
+    """Terminal rows (styled_row() pairs) for the phone's screen view: the lines and their runs, without the empty
+    rows: Claude Code clears its screen when it redraws, which leaves a screen's worth of blank rows above what it
+    draws again, and the user saw them as a big black block over the conversation. Leading and trailing blank rows
+    go, and a run of blank rows becomes one."""
+    lines, spans = [], []
+    for text, runs in rows:
+        if text or (lines and lines[-1]):
+            lines.append(text)
+            spans.append(runs)
+    while lines and not lines[-1]:
+        lines.pop()
+        spans.pop()
+    return lines, spans
+
+
+def phone_since_clear(lines, spans, kind):
+    """An agent tab's lines from its latest banner on, the same for Claude, Codex and Gemini. Claude's /clear in classic mode
+    and Codex's /new only redraw the screen, so the old conversation stays in the scrollback above the new banner; the
+    user expects a cleared session to clear the phone's view. A resumed session reprints its conversation below its
+    banner, so nothing it shows is lost."""
+    banner = AGENT_BANNERS.get(kind)
+    for at in range(len(lines) - 1, 0, -1) if banner else ():
+        if banner.match(lines[at]):
+            return lines[at:], spans[at:]
+    return lines, spans
+
+
+def phone_screen_part(lines, spans, sent, version):
+    """What the phone needs of a terminal (it mirrors the desktop's whole history, which the user asked for), given
+    what it was last sent (`sent`: the version it holds, `head`, the index in `lines` its copy starts at, and that
+    copy) when it still holds that version: a page of older lines to put in front (`prepend`), how many of its lines
+    stay (`keep`) and the lines after them. Its copy then equals lines[head:]. Otherwise the newest PHONE_PAGE lines.
+    Returns (answer, what it holds now); answer is None when nothing changed."""
+    if sent and version == sent['version'] and sent['lines']:
+        old, old_spans = sent['lines'], sent['spans']
+        at = phone_copy_start(lines, old, sent['head'], len(lines) - sent['total'])
+        head = max(0, at - PHONE_PAGE)
+        new, new_spans = lines[at:], spans[at:]
+        keep, most = 0, min(len(old), len(new))
+        while keep < most and old[keep] == new[keep] and old_spans[keep] == new_spans[keep]:
+            keep += 1
+        if head == at == sent['head'] and keep == len(old) == len(new):
+            return None, sent
+        answer = {'head': head, 'prepend': lines[head:at], 'prepend_spans': spans[head:at],
+                  'keep': keep, 'lines': new[keep:], 'spans': new_spans[keep:]}
+    else:
+        head = max(0, len(lines) - PHONE_PAGE)
+        answer = {'head': head, 'prepend': [], 'prepend_spans': [], 'keep': 0, 'lines': lines[head:],
+                  'spans': spans[head:], 'full': True}
+    answer['version'] = secrets.token_hex(6)
+    return answer, {'version': answer['version'], 'head': head, 'lines': lines[head:], 'spans': spans[head:],
+                    'total': len(lines)}
+
+
+def phone_copy_start(lines, copy, head, grown):
+    """Where the phone's copy now starts in `lines`: at `head` when lines were only added at the bottom, further down
+    when older rows were added in front (Nocturne's cache filling in a long history), anywhere between when both.
+    Found by its first lines; whatever it returns, the phone ends up with exactly the lines after the new head, and a
+    good guess only keeps the answer small (a wrong one resent the whole copy on every poll while the cache filled)."""
+    size = min(20, len(copy))
+    for at in dict.fromkeys([head + max(grown, 0), head, *range(max(0, head - 50), head + max(grown, 0) + 51)]):
+        if 0 <= at <= len(lines) and lines[at:at + size] == copy[:size]:
+            return at
+    return min(head, len(lines))
+
+
+def phone_history_part(entry, gen, have):
+    """What the phone needs: from its last message on (that one may have grown) when it holds this read, else all."""
+    first, messages = entry['first'], entry['messages']
+    if gen == entry['gen'] and isinstance(have, int) and first <= have <= first + len(messages):
+        return {'gen': entry['gen'], 'from': have, 'messages': messages[have - first:]}
+    return {'gen': entry['gen'], 'from': first, 'messages': messages, 'reset': True}
+
+
+def phone_images_dir():
+    return STORE.parent / 'phone-images'
+
+
+def phone_save_image(data):
+    """Save an image sent from the phone (base64) beside STORE, never in a project, readable by the user only, and
+    delete the ones older than PHONE_IMAGE_DAYS. Returns the path, or raises ValueError for anything that isn't an image."""
+    if not isinstance(data, str) or len(data) > PHONE_IMAGE_MAX * 4 // 3 + 8:
+        raise ValueError('That image is too large.')
+    raw = __import__('base64').b64decode(data, validate=True)
+    ext = next((ext for magic, ext in PHONE_IMAGE_TYPES if raw.startswith(magic)
+                and (ext != 'webp' or raw[8:12] == b'WEBP')), None)
+    if ext is None or len(raw) > PHONE_IMAGE_MAX:
+        raise ValueError('Only JPEG, PNG, GIF or WebP images can be sent.')
+    folder = phone_images_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(folder, 0o700)
+    cutoff = time.time() - PHONE_IMAGE_DAYS * 86400
+    for old in folder.iterdir():
+        try:
+            if old.is_file() and old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            pass
+    path = folder / f'{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(4)}.{ext}'
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as handle:
+        handle.write(raw)
+    return path
+
+
+def phone_file():
+    return STORE.parent / 'phone.json'
+
+
+# Notifications reach a phone whose app is closed through Expo's push service, which forwards them to Google (FCM) and
+# Apple (APNs). The user chose that, with the project and tab names in the text (2026-12-14); never a prompt, command
+# or question. The token lives in phone.json, so unpairing removes it.
+PUSH_URL = 'https://exp.host/--/api/v2/push/send'
+PUSH_TOKEN_RE = re.compile(r'^Expo(?:nent)?PushToken\[[\w-]{8,64}\]$')
+PUSH_TIMEOUT = 10
+PUSH_DELAY = 6  # Seconds an approval or question waits before the phone is told: most are answered at the desk.
+PUSH_RECENT = 8  # A phone that asked this recently has the app open and shows prompts itself.
+PUSH_APPROVAL = re.compile(r'\b(allow|permission|approve|proceed|run)\b', re.I)
+
+
+def phone_push_token():
+    try:
+        token = json.loads(phone_file().read_text()).get('push')
+    except (OSError, ValueError, AttributeError):
+        return None
+    return token if isinstance(token, str) and PUSH_TOKEN_RE.match(token) else None
+
+
+def save_push_token(token):
+    """Keep (or with None, forget) the phone's push token beside its pairing key."""
+    try:
+        data = json.loads(phone_file().read_text())
+        if not isinstance(data, dict):
+            return False
+        data['push'] = token
+        if token is None:
+            data.pop('push')
+        write_private_json(phone_file(), data)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def send_push(token, title, body, tab=None):
+    """One notification through Expo's push service (on a thread). 'ok', 'gone' (the token is no longer valid) or 'rejected'."""
+    message = {'to': token, 'title': title, 'body': body, 'sound': 'default', 'priority': 'high', 'channelId': 'default',
+               'data': {'tab': tab} if tab else {}}
+    request = urllib.request.Request(PUSH_URL, json.dumps(message).encode(), {
+        'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'Nocturne'})
+    with urllib.request.urlopen(request, timeout=PUSH_TIMEOUT) as response:
+        reply = json.loads(response.read(1 << 16))
+    ticket = reply.get('data') if isinstance(reply, dict) else None
+    ticket = ticket[0] if isinstance(ticket, list) and ticket else ticket
+    if isinstance(ticket, dict) and ticket.get('status') == 'error':
+        return 'gone' if (ticket.get('details') or {}).get('error') == 'DeviceNotRegistered' else 'rejected'
+    return 'ok'
+
+
+def phone_pairing():
+    """The paired phone's key and port (phone.json beside STORE, mode 0600), or None before pairing."""
+    try:
+        data = json.loads(phone_file().read_text())
+        key = urllib.parse.unquote(data['key'])
+        raw = __import__('base64').urlsafe_b64decode(key + '=' * (-len(key) % 4))
+        port = data.get('port', PHONE_PORT)
+        if len(raw) != 32 or not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+            return None
+        return {'key': raw, 'port': port, 'paired_at': data.get('paired_at')}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def b64url(data):
+    return __import__('base64').urlsafe_b64encode(data).decode().rstrip('=')
+
+
+def unb64url(text):
+    if not isinstance(text, str) or len(text) > PHONE_BODY * 2:
+        raise ValueError('not base64')
+    return __import__('base64').urlsafe_b64decode(text + '=' * (-len(text) % 4))
+
+
+def phone_keys(key, direction):
+    """The cipher and signing keys for one direction ('req' phone → Nocturne, 'res' back), derived from the pairing key."""
+    import hmac
+    return (hmac.new(key, b'nocturne-phone enc ' + direction.encode(), hashlib.sha256).digest(),
+            hmac.new(key, b'nocturne-phone mac ' + direction.encode(), hashlib.sha256).digest())
+
+
+def phone_stream(key, nonce, size):
+    import hmac
+    blocks = (hmac.new(key, nonce + i.to_bytes(4, 'big'), hashlib.sha256).digest() for i in range((size + 31) // 32))
+    return b''.join(blocks)[:size]
+
+
+def phone_seal(key, data, direction):
+    """Encrypt then sign one message (HMAC-SHA256 in counter mode, then HMAC-SHA256 over nonce and ciphertext):
+    the standard library has no AES, and the phone app does the same in plain JS. Terminal text and sudo passwords
+    never cross the network in clear, and nothing unsigned is acted on."""
+    import hmac
+    cipher_key, sign_key = phone_keys(key, direction)
+    nonce = secrets.token_bytes(16)
+    plain = json.dumps(data, ensure_ascii=False).encode()
+    stream = phone_stream(cipher_key, nonce, len(plain))
+    cipher = (int.from_bytes(plain, 'big') ^ int.from_bytes(stream, 'big')).to_bytes(len(plain), 'big') if plain else b''
+    tag = hmac.new(sign_key, nonce + cipher, hashlib.sha256).digest()
+    return {'v': 1, 'n': b64url(nonce), 'c': b64url(cipher), 't': b64url(tag)}
+
+
+def phone_open(key, box, direction):
+    """The message inside a sealed box, or None when it was not signed with this key."""
+    import hmac
+    try:
+        nonce, cipher, tag = unb64url(box['n']), unb64url(box['c']), unb64url(box['t'])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if box.get('v') != 1 or len(nonce) != 16:
+        return None
+    cipher_key, sign_key = phone_keys(key, direction)
+    if not hmac.compare_digest(hmac.new(sign_key, nonce + cipher, hashlib.sha256).digest(), tag):
+        return None
+    stream = phone_stream(cipher_key, nonce, len(cipher))
+    plain = (int.from_bytes(cipher, 'big') ^ int.from_bytes(stream, 'big')).to_bytes(len(cipher), 'big') if cipher else b''
+    try:
+        data = json.loads(plain.decode())
+    except ValueError:
+        return None
+    return dict(data, _nonce=box['n']) if isinstance(data, dict) else None
+
+
+def phone_addresses():
+    """This machine's IPv4 addresses the phone can reach, the one with the default route first. Nothing is sent."""
+    import socket, fcntl, struct
+    found = []
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(('192.0.2.1', 9))  # A documentation address: connecting a UDP socket only picks the route.
+        found.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    for _, name in socket.if_nameindex():
+        if name == 'lo' or name.startswith(('docker', 'veth', 'br-', 'virbr', 'podman')):
+            continue
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack('256s', name[:15].encode()))  # SIOCGIFADDR
+            address = socket.inet_ntoa(packed[20:24])
+            if not address.startswith('127.') and address not in found:
+                found.append(address)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+    return found[:4]
+
+
+def phone_pair_link(pairing, addresses):
+    """What the pairing QR code holds: where to reach this Nocturne and the key. Only shown on this screen."""
+    return (f'nocturne://pair?v=1&h={",".join(addresses)}&p={pairing["port"]}&k={b64url(pairing["key"])}')
+
+
+# QR codes for the pairing link: byte mode, error correction M, versions 1–10 (the standard has no stdlib encoder).
+QR_ECC_M = (10, 16, 26, 18, 24, 16, 18, 22, 22, 26)  # Error correction codewords per block, versions 1–10.
+QR_BLOCKS_M = (1, 1, 1, 2, 2, 4, 4, 4, 5, 5)
+QR_ALIGN = ((), (6, 18), (6, 22), (6, 26), (6, 30), (6, 34), (6, 22, 38), (6, 24, 42), (6, 26, 46), (6, 28, 50))
+
+
+def qr_raw_codewords(version):
+    """Codewords a version holds once finders, timing, alignment, format and version info are placed."""
+    modules = (16 * version + 128) * version + 64
+    if version >= 2:
+        count = version // 7 + 2
+        modules -= (25 * count - 10) * count - 55
+        if version >= 7:
+            modules -= 36
+    return modules // 8
+
+
+def qr_multiply(x, y):
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def qr_ecc(data, degree):
+    divisor = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            divisor[j] = qr_multiply(divisor[j], root)
+            if j + 1 < degree:
+                divisor[j] ^= divisor[j + 1]
+        root = qr_multiply(root, 2)
+    result = [0] * degree
+    for byte in data:
+        factor = byte ^ result.pop(0)
+        result.append(0)
+        for i, coefficient in enumerate(divisor):
+            result[i] ^= qr_multiply(coefficient, factor)
+    return result
+
+
+def qr_matrix(text):
+    """The QR code for text as rows of booleans (True is dark), without the quiet zone."""
+    data = text.encode()
+    for version in range(1, 11):
+        capacity = qr_raw_codewords(version) - QR_ECC_M[version - 1] * QR_BLOCKS_M[version - 1]
+        count_bits = 8 if version < 10 else 16
+        if 4 + count_bits + len(data) * 8 <= capacity * 8:
+            break
+    else:
+        raise ValueError('too long for a QR code')
+    bits = [int(b) for b in f'0100{len(data):0{count_bits}b}'] + [int(b) for byte in data for b in f'{byte:08b}']
+    bits += [0] * min(4, capacity * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    codewords = [int(''.join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(codewords) < capacity:
+        codewords.append(pad)
+        pad ^= 0xEC ^ 0x11
+    # Split into blocks, add error correction to each, interleave.
+    blocks_count, degree, raw = QR_BLOCKS_M[version - 1], QR_ECC_M[version - 1], qr_raw_codewords(version)
+    short_len, short_count = raw // blocks_count, blocks_count - raw % blocks_count
+    blocks, at = [], 0
+    for i in range(blocks_count):
+        length = short_len - degree + (i >= short_count)
+        block = codewords[at:at + length]
+        at += length
+        blocks.append((block, qr_ecc(block, degree)))
+    final = [b[0][i] for i in range(short_len - degree + 1) for b in blocks if i < len(b[0])]
+    final += [b[1][i] for i in range(degree) for b in blocks]
+    size = version * 4 + 17
+    dark = [[False] * size for _ in range(size)]
+    fixed = [[False] * size for _ in range(size)]
+
+    def put(x, y, value):
+        dark[y][x], fixed[y][x] = value, True
+    for i in range(size):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                x, y = cx + dx, cy + dy
+                if 0 <= x < size and 0 <= y < size:
+                    put(x, y, max(abs(dx), abs(dy)) not in (2, 4))
+    align = QR_ALIGN[version - 1]
+    for i, ax in enumerate(align):
+        for j, ay in enumerate(align):
+            if (i, j) in ((0, 0), (0, len(align) - 1), (len(align) - 1, 0)):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    put(ax + dx, ay + dy, max(abs(dx), abs(dy)) != 1)
+    if version >= 7:
+        rem = version
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        info = version << 12 | rem
+        for i in range(18):
+            bit = (info >> i) & 1 == 1
+            put(size - 11 + i % 3, i // 3, bit)
+            put(i // 3, size - 11 + i % 3, bit)
+
+    def draw_format(mask):
+        value = mask  # Error correction M is 00.
+        rem = value
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        info = (value << 10 | rem) ^ 0x5412
+        bit = lambda i: (info >> i) & 1 == 1
+        for i in range(6):
+            put(8, i, bit(i))
+        put(8, 7, bit(6))
+        put(8, 8, bit(7))
+        put(7, 8, bit(8))
+        for i in range(9, 15):
+            put(14 - i, 8, bit(i))
+        for i in range(8):
+            put(size - 1 - i, 8, bit(i))
+        for i in range(8, 15):
+            put(8, size - 15 + i, bit(i))
+        put(8, size - 8, True)
+    draw_format(0)  # Reserves the format modules before the data goes in.
+    index, right = 0, size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vertical in range(size):
+            for j in range(2):
+                x = right - j
+                y = size - 1 - vertical if (right + 1) & 2 == 0 else vertical
+                if not fixed[y][x] and index < len(final) * 8:
+                    dark[y][x] = (final[index >> 3] >> (7 - (index & 7))) & 1 == 1
+                    index += 1
+        right -= 2
+    masks = (lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0, lambda x, y: (x + y) % 3 == 0,
+             lambda x, y: (x // 3 + y // 2) % 2 == 0, lambda x, y: x * y % 2 + x * y % 3 == 0,
+             lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0, lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0)
+    base = [row[:] for row in dark]
+
+    def masked(number):
+        out = [row[:] for row in base]
+        for y in range(size):
+            for x in range(size):
+                if not fixed[y][x] and masks[number](x, y):
+                    out[y][x] = not out[y][x]
+        return out
+
+    def penalty(grid):
+        score = 0
+        lines = [''.join('1' if v else '0' for v in row) for row in grid]
+        lines += [''.join('1' if grid[y][x] else '0' for y in range(size)) for x in range(size)]
+        for line in lines:
+            for run in re.findall(r'0{5,}|1{5,}', line):
+                score += len(run) - 2
+            padded = '0000' + line + '0000'
+            score += 40 * (len(re.findall(r'(?=10111010000)', padded)) + len(re.findall(r'(?=00001011101)', padded)))
+        for y in range(size - 1):
+            for x in range(size - 1):
+                if grid[y][x] == grid[y][x + 1] == grid[y + 1][x] == grid[y + 1][x + 1]:
+                    score += 3
+        total = sum(map(sum, grid))
+        return score + 10 * (abs(total * 20 - size * size * 10) // (size * size))
+    best = None
+    for number in range(8):
+        dark = masked(number)
+        draw_format(number)
+        score = penalty(dark)
+        if best is None or score < best[0]:
+            best = (score, [row[:] for row in dark])
+    return best[1]
+
+
+def screen_alert(lines):
+    """What the bottom of a terminal asks for, from its text: a sudo password, or a numbered choice with a selection
+    mark (Claude's, Codex's and Gemini's own approval prompts). Returns None, {'type': 'password', …} or {'type': 'choice', …}."""
+    rows = [line.rstrip() for line in lines]
+    while rows and not rows[-1].strip():
+        rows.pop()
+    if not rows:
+        return None
+    last = rows[-1].strip()
+    if SUDO_PROMPT.search(last) and len(last) < 160:
+        return {'type': 'password', 'prompt': last, 'key': hashlib.sha1(('\n'.join(rows[-3:])).encode()).hexdigest()[:12]}
+    return numbered_choice(rows[-30:]) or menu_choice(rows[-30:])
+
+
+def choice_alert(question, context, choices, selected):
+    """`selected`: the option the CLI's selection mark is on, where arrow keys start from."""
+    text = '\n'.join(context + [question] + [c['label'] for c in choices])
+    return {'type': 'choice', 'question': question, 'context': context[-10:], 'choices': choices, 'selected': selected,
+            'key': hashlib.sha1(text.encode()).hexdigest()[:12]}
+
+
+def choice_signature(alert):
+    """What a choice asks, without the text above it (which a redraw can clear): its question and option labels."""
+    return alert['question'], tuple(choice['label'] for choice in alert['choices'])
+
+
+ASK_FRESH = 3  # Seconds of output after a permission hook that still belong to the prompt it shows.
+
+
+def hook_alert(term):
+    """What the agent's hooks say it waits on (cli/asks/<term id>, written by `set_ask()` in the hook script), as a phone
+    alert, for when the screen doesn't show one `screen_alert()` can read: a permission Claude asked for (Yes is
+    Enter, No is Esc; only while no output came since, so an answered or interrupted one is gone) or the question a
+    turn ended on (until the next prompt)."""
+    root, term_id = cli_dir(), getattr(term, 'term_id', '')
+    try:
+        ask = json.loads((root / 'asks' / term_id).read_text()) if root and term_id else None
+    except (OSError, ValueError):
+        return None
+    if not isinstance(ask, dict) or not isinstance(ask.get('at'), (int, float)):
+        return None
+    key = hashlib.sha1(f"{ask.get('kind')}{ask['at']}".encode()).hexdigest()[:12]
+    if ask.get('kind') == 'question' and isinstance(ask.get('question'), str) and ask['question'].strip():
+        return {'type': 'question', 'question': ask['question'][:400], 'key': key}
+    if ask.get('kind') == 'permission' and getattr(term, 'output_at', 0) < ask['at'] + ASK_FRESH:
+        detail = str(ask.get('detail') or '')[:400]
+        return {'type': 'choice', 'question': f"Allow {str(ask.get('tool') or 'this tool')[:80]}?", 'context': [detail] if detail else [],
+                'choices': [{'number': 1, 'label': 'Yes', 'shortcut': 'enter'}, {'number': 2, 'label': 'No', 'shortcut': 'esc'}],
+                'selected': 0, 'key': key, 'hook': True}
+    return None
+
+
+def numbered_choice(rows):
+    """A numbered choice with a selection mark under a question: Claude's and Codex's approval prompts and questions,
+    numbered menus such as /model."""
+    clean = [line.strip().strip(FRAME_CHARS).strip() for line in rows]
+    end = len(clean)
+    for _ in range(6):  # Hints under the options: "Esc to cancel", a blank framed line, the last option's description.
+        if end and not CHOICE_LINE.match(clean[end - 1]):
+            end -= 1
+    # Options, each maybe followed by a few description lines (Claude's and Codex's questions describe every option).
+    options, details, gap, at = [], [], [], end - 1
+    while at >= 0:
+        match = CHOICE_LINE.match(clean[at])
+        if match:
+            options.insert(0, match)
+            details.insert(0, ' '.join(line for line in reversed(gap) if line))
+            gap = []
+        elif options and len(gap) < CHOICE_DETAIL and not clean[at].endswith('?'):
+            gap.append(clean[at])
+        else:
+            break
+        at -= 1
+    at += len(gap)  # Lines between the question and the first option are not a description.
+    numbers = [int(m.group(2)) for m in options]
+    if len(options) < 2 or numbers != list(range(1, len(options) + 1)) or not any(m.group(1) for m in options):
+        return None
+    question = next((i for i in range(at, max(-1, at - 12), -1) if clean[i].endswith('?')), None)
+    if question is None and any(QUESTION_HINT.search(line) for line in clean[end:]):
+        # A question screen or menu (Claude's "Enter to select", Codex's "enter to submit answer") with no "?".
+        question = next((i for i in range(at, max(-1, at - 4), -1) if clean[i]), None)
+    if question is None:
+        return None
+    context = [line for line in clean[max(0, question - 6):question] + clean[question + 1:at + 1] if line]  # Codex puts the command after its question.
+    choices = []
+    for match, detail in zip(options, details):
+        text = match.group(3)
+        key = CHOICE_KEY.search(text)
+        shortcut = key.group(1).lower() if key and key.group(1).lower() in PHONE_KEYS else None
+        label, _, beside = text.partition('  ')  # Codex writes an option's description beside it, after a gap.
+        detail = ' '.join(part for part in (beside.strip(), detail) if part)
+        choices.append({'number': match.group(2), 'label': label, 'detail': detail, 'shortcut': shortcut,
+                        'key': shortcut or (match.group(2) if match.group(2) in PHONE_KEYS else 'enter')})
+    selected = next(i for i, m in enumerate(options) if m.group(1))
+    return choice_alert(clean[question], context, choices, selected)
+
+
+def menu_choice(rows):
+    """An unnumbered arrow menu (Claude's /resume, Codex's pickers): one row with a selection mark and its sibling rows
+    starting in the same column, under a title and above a menu footer (QUESTION_HINT). The footer is required, so a
+    draft in the agent's prompt box is never taken for a menu."""
+    body = []
+    for line in rows:
+        line = line.rstrip().rstrip(FRAME_CHARS).rstrip()
+        left = re.match(r'^\s*[│┃║|]?', line).end()  # A frame's left edge, kept out of the indentation.
+        body.append(line[left:] if line[:left].strip() else line)
+    marked = [i for i, line in enumerate(body) if MENU_LINE.match(line)]
+    if len(marked) != 1:
+        return None
+    mark = MENU_LINE.match(body[marked[0]])
+    column = body[marked[0]].index(mark.group(3))  # Where each option's text starts.
+
+    def indent(line):
+        return len(line) - len(line.lstrip())
+
+    def is_option(line):
+        return line.strip() and indent(line) == column and not MENU_LINE.match(line)
+
+    first = marked[0]
+    while first > 0 and (is_option(body[first - 1]) or body[first - 1].strip() and indent(body[first - 1]) > column):
+        first -= 1
+    last = marked[0]
+    while last + 1 < len(body) and (is_option(body[last + 1]) or body[last + 1].strip() and indent(body[last + 1]) > column):
+        last += 1
+    while first < marked[0] and not is_option(body[first]):  # A block starts with an option, not a description.
+        first += 1
+    options, selected = [], 0
+    for i in range(first, last + 1):
+        if i == marked[0] or is_option(body[i]):
+            if i == marked[0]:
+                selected = len(options)
+            text = mark.group(3) if i == marked[0] else body[i].strip()
+            label, _, beside = text.partition('  ')
+            options.append({'number': '', 'label': label, 'detail': beside.strip(), 'shortcut': None, 'key': ''})
+        elif options:
+            options[-1]['detail'] = ' '.join(part for part in (options[-1]['detail'], body[i].strip()) if part)
+    footer = [line.strip().strip(FRAME_CHARS).strip() for line in body[last + 1:last + 7]]
+    if len(options) < 2 or not any(QUESTION_HINT.search(line) for line in footer):
+        return None
+    above = [line.strip().strip(FRAME_CHARS).strip() for line in body[max(0, first - 10):first]]
+    above = [line for line in above if line]
+    if not above:
+        return choice_alert('Choose an option', [], options, selected)
+    # The title is the question asked above the menu, else the line right above it ("Security guide" is only a link
+    # under Claude's folder-trust question).
+    at = next((i for i in range(len(above) - 1, -1, -1) if '?' in above[i]), len(above) - 1)
+    return choice_alert(above[at], (above[:at] + above[at + 1:])[-6:], options, selected)
+
+
+class PhoneBridge:
+    """The paired phone app's way in: a small HTTP server on this machine's network addresses, running only while a
+    phone is paired. Every request and answer is sealed with the pairing key (phone_seal()); a request that isn't
+    signed, is older than PHONE_SKEW or repeats a nonce gets nothing. Requests are read on threads; tabs are only
+    touched on the GTK main loop. The phone sees the terminals as text and types like the Chrome bridge does."""
+
+    def __init__(self, window, pairing=None):
+        self.window = window
+        self.pairing = pairing
+        self.server = None
+        self.error = None
+        self.seen = {}  # Request nonce -> time, against replays.
+        self.lock = threading.Lock()
+        self.last_seen = None
+        self.alerts = {}  # term -> (output_at, alert): screens are only read again after they changed.
+        self.sent = {}  # tab id -> what the phone holds of its terminal (phone_screen_part()).
+        self.push_token = None
+        self.waiting = {}  # What waits for an answer -> when the watcher first saw it.
+        self.told = set()  # ... and what the phone was already notified about.
+
+    def start(self, pairing=None):
+        from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+        self.stop()
+        self.pairing = pairing or self.pairing or phone_pairing()
+        if not self.pairing:
+            return False
+        self.push_token = phone_push_token()
+        bridge = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass  # Requests hold terminal text and passwords: never logged.
+
+            def do_GET(self):
+                self.send_response(404)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def do_POST(self):
+                size = int(self.headers.get('Content-Length') or 0)
+                status, body = 403, b''
+                if self.path == '/v1' and 0 < size <= PHONE_BODY:
+                    status, body = bridge.answer(self.rfile.read(size))
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(body)
+        try:
+            server = ThreadingHTTPServer(('0.0.0.0', self.pairing['port']), Handler)
+        except OSError as error:
+            self.error = f'Port {self.pairing["port"]} is in use.' if error.errno == 98 else str(error)
+            log('phone', f'the phone bridge could not listen: {error}')
+            return False
+        server.daemon_threads = True
+        self.server, self.error = server, None
+        threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
+        log('phone', f'listening for the paired phone on port {self.pairing["port"]}')
+        return True
+
+    def stop(self):
+        server, self.server = self.server, None
+        if server is not None:
+            threading.Thread(target=lambda: (server.shutdown(), server.server_close()), daemon=True).start()
+
+    def answer(self, raw):
+        """One HTTP request body in, (status, body) out. Runs on the server's thread."""
+        pairing = self.pairing
+        try:
+            box = json.loads(raw)
+        except ValueError:
+            return 400, b''
+        request = phone_open(pairing['key'], box, 'req') if pairing and isinstance(box, dict) else None
+        if request is None:
+            return 403, b''  # Not this phone: say nothing else.
+        nonce, now = request.pop('_nonce'), time.time()
+        reply = lambda data: (200, json.dumps(phone_seal(pairing['key'], dict(data, re=nonce, now=int(now * 1000)), 'res')).encode())
+        with self.lock:
+            for old, at in list(self.seen.items()):
+                if now - at > PHONE_SKEW * 2:
+                    del self.seen[old]
+            if nonce in self.seen:
+                return 403, b''
+            self.seen[nonce] = now
+        sent = request.get('ts')
+        if not isinstance(sent, (int, float)) or abs(now - sent / 1000) > PHONE_SKEW:
+            return reply({'error': 'clock', 'message': "The phone's clock differs from this computer's. Retrying with its time."})
+        self.last_seen = now
+        done, box = threading.Event(), {}
+
+        def finish(result):
+            box.setdefault('reply', result)
+            done.set()
+
+        def run():
+            try:
+                if request.get('op') == 'history':
+                    self.history(request, finish)  # Reads the conversation file in the background, then finishes.
+                elif request.get('op') == 'skills':
+                    self.skills(request, finish)  # Codex's own list takes a few seconds: read in the background.
+                else:
+                    finish(self.handle(request))
+            except Exception as error:  # A bad request must not take the window down.
+                log('error', f'phone request failed: {error!r}')
+                finish({'error': 'Nocturne could not do that. See ~/.local/state/nocturne/nocturne.log.'})
+            return False
+        GLib.idle_add(run)
+        if not done.wait(PHONE_WAIT):
+            return reply({'error': 'Nocturne is busy. Try again.'})
+        return reply(box['reply'])
+
+    # Requests, on the GTK main loop.
+
+    def handle(self, request):
+        op = request.get('op')
+        if op == 'hello':
+            return {'app': 'nocturne', 'version': 1}
+        if op == 'state':
+            return self.state(request)
+        if op == 'send':
+            return self.send(request)
+        if op == 'key':
+            return self.key(request)
+        if op == 'password':
+            return self.password(request)
+        if op == 'approve':
+            return self.approve(request)
+        if op == 'open_project':
+            return self.open_project(request)
+        if op == 'resume':
+            return self.resume(request)
+        if op == 'choose':
+            return self.choose(request)
+        if op == 'push':
+            return self.register_push(request)
+        if op == 'settings':
+            return {kind: agent_settings(kind, self.settings_term(kind, request.get('tab'))) for kind in ('claude', 'codex', 'gemini')}
+        if op == 'set_session':
+            return self.set_session(request)
+        return {'error': f'Nocturne does not know “{one_line(str(op), 40)}”. Update the app and Nocturne together.'}
+
+    def settings_term(self, kind, tab):
+        """The tab whose model Settings shows for a CLI: the one on screen when it runs that CLI, else its newest running one."""
+        term = self.find(tab) if tab else None
+        if term is not None and term.kind == kind:
+            return term
+        mine = [t for _, t in self.tabs() if t.kind == kind and t.session.get('id')]
+        return max(mine, key=lambda t: (not t.deferred, getattr(t, 'active_at', 0) or 0), default=None)
+
+    def register_push(self, request):
+        """The app's Expo push token, sent each time it starts. Notifications go only to the paired phone."""
+        token = request.get('token')
+        if not isinstance(token, str) or not PUSH_TOKEN_RE.match(token):
+            return {'error': 'That is not an Expo push token.'}
+        if token != self.push_token:
+            if not save_push_token(token):
+                return {'error': 'Nocturne could not save the phone\'s notification token.'}
+            self.push_token = token
+            log('phone', 'the phone registered for notifications')
+        return {'ok': True}
+
+    def push(self, title, body, tab=None):
+        """Notify the phone, unless it has no token or its app is open (it shows prompts itself). True when sent."""
+        token = self.push_token
+        if not token or not self.pairing or (self.last_seen and time.time() - self.last_seen < PUSH_RECENT):
+            return False
+        in_background(lambda: send_push(token, title, body, tab), lambda result, error: self.pushed(token, result, error))
+        return True
+
+    def pushed(self, token, result, error):
+        if error is not None:
+            log('phone', f'notification not sent: {type(error).__name__}')
+        elif result == 'gone':
+            if token == self.push_token:
+                self.push_token = None
+                save_push_token(None)
+            log('phone', 'the phone no longer accepts notifications; it registers again when the app opens')
+        elif result != 'ok':
+            log('phone', 'Expo refused a notification')
+
+    def watch(self):
+        """Every 2s: notify the phone of an approval, question or password that has waited PUSH_DELAY unanswered, unless
+        the user is looking at that tab in Nocturne. Each one is announced once."""
+        if not self.push_token or not self.pairing or not hasattr(self.window, 'scratch'):
+            self.waiting, self.told = {}, set()
+            return
+        now, found = time.time(), {}
+        for workspace, term in self.tabs():
+            if getattr(getattr(workspace, 'row', None), 'gone', False):
+                continue
+            alert = self.alert(term)
+            if alert:
+                found[(ChromeBridge.tab_id(term), alert['key'])] = (workspace, term, alert)
+        approval = self.window.phone_approval()
+        if approval:
+            found[('approval', approval['id'])] = (None, None, approval)
+        self.waiting = {key: self.waiting.get(key, now) for key in found}
+        self.told &= set(found)
+        for key, (workspace, term, alert) in found.items():
+            if key in self.told or now - self.waiting[key] < PUSH_DELAY:
+                continue
+            if term is None:
+                title, body, tab = f'{alert["agent"]} needs approval', alert['project'], None
+            else:
+                if self.window.shown_on_desktop(workspace, term):
+                    continue
+                label = AGENTS[term.kind]['label']
+                if alert['type'] == 'password':
+                    title = f'{label} needs a password'
+                elif alert['type'] == 'question' or not PUSH_APPROVAL.search(alert.get('question') or ''):
+                    title = f'{label} has a question'
+                else:
+                    title = f'{label} needs approval'
+                body = f'{workspace.project["name"]} · {term.page.tab_title.get_text()}'
+                tab = key[0]
+            if self.push(title, body, tab):
+                self.told.add(key)
+
+    def tabs(self):
+        if not hasattr(self.window, 'scratch'):
+            return []
+        return [(workspace, term) for workspace in self.window.all_workspaces() for term in workspace.terminals()
+                if term.kind in PHONE_KINDS and not term.transient]
+
+    def history(self, request, finish):
+        """An agent tab's conversation for the phone's chat view: the Chrome panel's reader (the CLI's own file; user
+        prompts, answers, one-line tool calls; nothing sent again while the file is unchanged). Shells have none."""
+        term = self.find(request.get('tab'))
+        if term is None:
+            finish({'error': 'That tab was closed in Nocturne.', 'closed': True})
+        elif term.kind not in BRIDGE_KINDS:
+            finish({'error': 'A shell has no conversation: it shows as a terminal.', 'shell': True})
+        else:
+            kind, ident, known, chrome = term.kind, term.session.get('id'), request.get('version'), self.window.bridge
+
+            def read():
+                path = bridge_file(kind, ident)
+                if path is None:
+                    return {'version': None, 'gen': None, 'from': 0, 'messages': [], 'reset': True}
+                info = path.stat()
+                version = f'{info.st_size}:{info.st_mtime_ns}'
+                if version == known:
+                    return {'version': version, 'unchanged': True, 'at': info.st_mtime}
+                entry = phone_conversation(kind, path)
+                part = phone_history_part(entry, request.get('gen'), request.get('have'))
+                return dict(part, version=version, at=info.st_mtime, last=entry['messages'][-1]['role'] if entry['messages'] else None)
+
+            def done(result, error):
+                if error is not None:
+                    finish({'error': 'Nocturne could not read this conversation.'})
+                    return
+                last = {'role': result.pop('last', None) or getattr(term, 'bridge_last', None), 'at': result.get('at', 0)}
+                term.bridge_last = last['role']
+                finish(dict(result, busy=chrome.busy(term, last) or bool(getattr(term, 'bridge_pending', None)),
+                            paused=bool(term.deferred)))
+            in_background(read, done)
+
+    def find(self, ident):
+        return next((term for _, term in self.tabs() if ChromeBridge.tab_id(term) == ident), None)
+
+    @staticmethod
+    def lines(term, count):
+        """The last count lines of a terminal, down to its last line with text, as plain text. Not just up to the cursor:
+        Claude's question screen keeps the cursor on the selected option, so the other options and the footer below
+        it were missing, and no question was ever detected (the user saw no modal). The screen's bottom is at most a
+        screen below the cursor; VTE's scroll range can't tell, because it restarts at 0 when a CLI clears the
+        scrollback (Claude Code does on every redraw) while row numbers keep counting (VTE 0.84). Rows dropped by
+        that clear come back empty; phone_styled() removes them from what the phone shows."""
+        rows = term.get_row_count()
+        end = term.get_cursor_position()[1] + rows - 1
+        start = max(0, end - count - rows + 1)  # Room for blank rows below.
+        text = term.get_text_range_format(Vte.Format.TEXT, start, 0, end, term.get_column_count())[0] or ''
+        rows = text.split('\n')
+        while rows and not rows[-1].strip():
+            rows.pop()
+        return rows[-count:]
+
+    @staticmethod
+    def read_styled(term, first, last):
+        """Rows first..last (inclusive, VTE row numbers) as styled_row() pairs, with the terminal's colors."""
+        if last < first:
+            return []
+        html = term.get_text_range_format(Vte.Format.HTML, first, 0, last, term.get_column_count())[0]
+        return [styled_row(runs) for runs in html_rows(html)]
+
+    @staticmethod
+    def styled_lines(term, count):
+        """The terminal's last `count` lines with their colors, down to the screen's bottom (see lines()). Reading a
+        whole history with colors took a second, so the rows above the screen, which only change when the CLI clears
+        the scrollback, are kept in `term.phone_rows` and read once; older ones are read PHONE_FILL rows per call, so
+        a long history fills in over a few polls instead of blocking Nocturne. Only the screen is read every time.
+        A clear (Claude Code redraws everything after one) shows as changed text just above the screen."""
+        rows = term.get_row_count()
+        cursor = term.get_cursor_position()[1]
+        top, bottom = max(0, cursor - rows + 1), cursor + rows - 1  # The screen starts at `top` at the earliest.
+        columns = term.get_column_count()
+
+        def probe(end):
+            return (term.get_text_range_format(Vte.Format.TEXT, max(0, end - 50), 0, end - 1, columns)[0] or '').rstrip() \
+                if end > 0 else ''
+
+        cache = getattr(term, 'phone_rows', None)
+        if cache is not None and (cache['end'] > top or probe(cache['end']) != cache['probe']):
+            cache = None
+        if cache is None:
+            cache = term.phone_rows = {'start': top, 'end': top, 'rows': [], 'probe': ''}
+        if top > cache['end']:
+            cache['rows'] += PhoneBridge.read_styled(term, cache['end'], top - 1)
+            cache['end'] = top
+        oldest = max(0, top - count)
+        if cache['start'] > oldest and len(cache['rows']) < count:
+            first = max(oldest, cache['start'] - PHONE_FILL)
+            cache['rows'][:0] = PhoneBridge.read_styled(term, first, cache['start'] - 1)
+            cache['start'] = first
+        del cache['rows'][:-count]
+        cache['probe'] = probe(cache['end'])
+        styled = cache['rows'] + PhoneBridge.read_styled(term, top, bottom)
+        while styled and not styled[-1][0]:
+            styled.pop()
+        return styled[-count:]
+
+    def alert(self, term):
+        if term.deferred or not term.ready:
+            return None
+        changed = getattr(term, 'output_at', 0)
+        known = self.alerts.get(term)
+        if not known or known[0] != changed:
+            known = (changed, screen_alert(self.lines(term, 40)))
+            self.alerts[term] = known
+        return known[1] or hook_alert(term)  # The hooks' ask changes without output: read each time (one small file).
+
+    def current(self):
+        workspace = self.window.current_workspace() if hasattr(self.window, 'scratch') else None
+        term = workspace and not workspace.screen and workspace.terminal()
+        return ChromeBridge.tab_id(term) if term and term.kind in PHONE_KINDS and not term.transient else None
+
+    def state(self, request):
+        """Every tab with what it asks for, Nocturne's own approval dialog, and the text of the tab the phone shows."""
+        self.alerts = {term: value for term, value in self.alerts.items() if term.page.get_parent() is not None}
+        tabs = []
+        for workspace, term in self.tabs():
+            if getattr(getattr(workspace, 'row', None), 'gone', False):
+                continue
+            tabs.append({'id': ChromeBridge.tab_id(term), 'name': term.page.tab_title.get_text(), 'kind': term.kind,
+                         'label': AGENTS[term.kind]['label'], 'project': workspace.project['name'],
+                         'project_id': self.project_id(workspace), 'paused': bool(term.deferred), 'alert': self.alert(term)})
+        current = self.current()
+        shown = request.get('tab') or current
+        result = {'tabs': tabs, 'current': current, 'approval': self.window.phone_approval(), 'projects': self.projects()}
+        term = self.find(shown) if request.get('screen', True) else None  # The chat view needs no terminal text.
+        if term is None and shown and self.find(shown):
+            result['screen'] = {'tab': shown, 'version': None, 'skipped': True}
+        if term is not None:
+            if term.deferred or not term.ready:
+                result['screen'] = {'tab': shown, 'version': 'paused', 'lines': [], 'paused': True}
+            else:
+                if request.get('diff'):  # The app mirrors the whole history and is sent what changed.
+                    lines, spans = phone_styled(self.styled_lines(term, PHONE_LINES))
+                    lines, spans = phone_since_clear(lines, spans, term.kind)
+                    part, self.sent[shown] = phone_screen_part(lines, spans, self.sent.get(shown), request.get('version'))
+                    result['screen'] = dict(part, tab=shown) if part else {'tab': shown, 'version': request.get('version'),
+                                                                           'unchanged': True}
+                else:  # An app built before that: the last lines, whole.
+                    lines, spans = phone_styled(self.styled_lines(term, PHONE_LEGACY_LINES))
+                    lines = phone_since_clear(lines, spans, term.kind)[0]
+                    version = hashlib.sha1('\n'.join(lines).encode()).hexdigest()[:16]
+                    result['screen'] = ({'tab': shown, 'version': version, 'unchanged': True} if version == request.get('version')
+                                        else {'tab': shown, 'version': version, 'lines': lines})
+        return result
+
+    @staticmethod
+    def project_id(workspace):
+        return 'home' if workspace.scratch else workspace.project['path']
+
+    def projects(self):
+        """Home and the imported projects, in the sidebar's order. A project not opened since Nocturne started lists its
+        saved sessions (no ids yet: open_project restores them as tabs)."""
+        if not hasattr(self.window, 'scratch'):
+            return []
+        current = self.window.current_workspace()
+        found = []
+        for row in self.window.project_list.get_children():
+            workspace = getattr(row, 'workspace', None)
+            if workspace is None or workspace.plain or row.gone:
+                continue
+            saved = [] if workspace.started else [
+                {'kind': record['kind'], 'name': record.get('name') or AGENTS[record['kind']]['label']}
+                for record in workspace.saved or [{'kind': kind} for kind in workspace.defaults] if record.get('kind') in PHONE_KINDS]
+            found.append({'id': self.project_id(workspace), 'name': workspace.project['name'], 'home': workspace.scratch,
+                          'current': workspace is current, 'opened': workspace.started, 'saved': saved})
+        return found
+
+    def open_project(self, request):
+        """Restore a project's saved sessions as tabs, without showing it in Nocturne or starting any of them."""
+        workspace = next((w for w in self.window.all_workspaces() if self.project_id(w) == request.get('project')), None)
+        if workspace is None:
+            return {'error': 'That project was removed from Nocturne.'}
+        if not workspace.started:
+            workspace.start(focus=False)
+            self.window.update_project_row(workspace)
+        return {'ok': True}
+
+    def send(self, request):
+        term, text, image = self.find(request.get('tab')), request.get('text') or '', request.get('image')
+        if term is None:
+            return {'error': 'That tab was closed in Nocturne. Pick another one.', 'closed': True}
+        if not isinstance(text, str) or len(text) > 20000 or (not text.strip() and not image):
+            return {'error': 'Type a message first.'}
+        images = []
+        if image:
+            try:
+                images.append(phone_save_image(image))
+            except (ValueError, OSError) as error:
+                return {'error': str(error) if isinstance(error, ValueError) else 'Nocturne could not save that image.'}
+            log('phone', f'image from the phone saved ({images[0].stat().st_size} bytes)')
+        if term.kind != 'shell':
+            return self.window.bridge.send({'tab': request.get('tab'), 'text': text}, source='the phone', images=images)
+        if images:
+            text = (str(images[0]) + ' ' + text).strip()  # A shell gets the image's path in its command line.
+        if getattr(term, 'bridge_pending', None):
+            return {'error': 'The last command is still waiting for this shell to start.'}
+        if getattr(term, 'typed', 0):
+            return {'error': "This shell has unsent text typed in Nocturne. Run or clear it there first."}
+        term.input_at = time.time()
+        log('phone', 'command from the phone for a shell tab')
+        text = text.replace('\r\n', '\n').replace('\r', '\n').strip()
+        if term.deferred or not term.ready:
+            self.window.bridge.deliver_later(term, text)  # A paused shell starts, then gets the command: sent once.
+            return {'ok': True, 'starting': True}
+        self.window.bridge.type_prompt(term, text)
+        return {'ok': True}
+
+    def resume(self, request):
+        """Start a paused tab from the phone without a message, as opening it in Nocturne does; the desktop keeps its tab."""
+        term = self.find(request.get('tab'))
+        if term is None:
+            return {'error': 'That tab was closed in Nocturne.', 'closed': True}
+        if term.deferred:
+            log('phone', f'a paused {term.kind} tab was resumed from the phone')
+            term.workspace.start_term(term)
+        return {'ok': True}
+
+    def key(self, request):
+        term, key = self.find(request.get('tab')), request.get('key')
+        if term is None:
+            return {'error': 'That tab was closed in Nocturne.', 'closed': True}
+        if key not in PHONE_KEYS:
+            return {'error': 'Nocturne does not send that key.'}
+        if term.deferred or not term.ready:
+            return {'error': 'That tab is paused. Tap Resume to start it.'}
+        term.input_at, typed = time.time(), getattr(term, 'typed', 0)
+        term.feed_child(PHONE_KEYS[key])
+        term.typed = typed  # VTE reports fed keys as typing; a key from the phone (an approval's "1") is not a draft.
+        return {'ok': True}
+
+    def choose(self, request):
+        """Answer the choice a tab shows (screen_alert(), read again now) with option `index`: the option's own
+        shortcut if it names one ((y), (esc)), else arrow keys from where the selection is, then Enter. Works for every
+        arrow menu, numbered or not, which is hard to drive with the key bar on a phone."""
+        term = self.find(request.get('tab'))
+        if term is None:
+            return {'error': 'That tab was closed in Nocturne.', 'closed': True}
+        return self.answer_choice(term, request.get('alert'), request.get('index'))
+
+    @staticmethod
+    def answer_choice(term, key, index):
+        """choose(), for a tab already found: also what the desktop chat view's option buttons call."""
+        if term.deferred or not term.ready:
+            return {'error': 'That tab is paused. Tap Resume to start it.'}
+        alert = screen_alert(PhoneBridge.lines(term, 40))
+        if not alert or alert['key'] != key:
+            alert = hook_alert(term)  # A permission only the hook saw.
+        if not alert or alert['type'] != 'choice' or alert['key'] != key:
+            return {'error': 'That prompt is no longer showing.'}
+        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(alert['choices']):
+            return {'error': 'That option is not there.'}
+        shortcut = alert['choices'][index].get('shortcut')
+        if shortcut:
+            keys = [PHONE_KEYS[shortcut]]
+        else:
+            moves = index - alert['selected']
+            keys = [PHONE_KEYS['down' if moves > 0 else 'up']] * abs(moves) + [PHONE_KEYS['enter']]
+        term.input_at, typed = time.time(), getattr(term, 'typed', 0)
+
+        def step():
+            if term.page.get_parent() is None or term.deferred or not term.ready:
+                return False
+            term.feed_child(keys.pop(0))
+            term.typed = typed  # Keys from the phone are not a draft.
+            if keys:
+                GLib.timeout_add(KEY_GAP, step)
+            return False
+        step()
+        return {'ok': True}
+
+    def skills(self, request, finish):
+        """The skills the tab's CLI can run, for the phone's skill picker: `/name` for Claude and Gemini, `$name` for Codex."""
+        term = self.find(request.get('tab'))
+        if term is None:
+            return finish({'error': 'That tab was closed in Nocturne.', 'closed': True})
+        if term.kind not in ('claude', 'codex', 'gemini'):
+            return finish({'skills': [], 'prefix': '', 'error': 'Skills are for Claude, Codex and Gemini tabs.'})
+        workspace = getattr(term, 'workspace', None)
+        project = str(Path.home()) if not workspace or workspace.scratch else workspace.project['path']
+        key, prefix = (term.kind, project), '$' if term.kind == 'codex' else '/'
+        cached = SKILL_CACHE.get(key)
+        if cached and time.time() - cached[0] < SKILLS_TTL:
+            return finish({'skills': cached[1], 'prefix': prefix})
+        work = {'claude': claude_skills, 'codex': codex_skills, 'gemini': gemini_skills}[term.kind]
+        work = (lambda find=work: find(project))
+
+        def done(found, error):
+            if error:
+                return finish({'error': 'Nocturne could not list the skills.'})
+            SKILL_CACHE[key] = (time.time(), found)
+            finish({'skills': found, 'prefix': prefix})
+        in_background(work, done)
+
+    def set_session(self, request):
+        """Model and effort from the phone's Settings: saved as the default for new Claude, Codex or Gemini tabs, and
+        switched in the tab on screen when it runs that CLI (`/model` and `/effort` for Claude, `/model … --reasoning=`
+        for Codex, `/model set` for Gemini, which has no effort), typed only into an empty, idle prompt."""
+        kind, model, effort = request.get('cli'), request.get('model'), request.get('effort')
+        if kind not in ('claude', 'codex', 'gemini'):
+            return {'error': 'Pick Claude, Codex or Gemini.'}
+        if kind == 'gemini':
+            effort = None  # Gemini has no effort setting.
+        for value in (model, effort):
+            if value is not None and (not isinstance(value, str) or (value and not SETTING_VALUE.fullmatch(value))):
+                return {'error': 'That is not a model or effort Nocturne knows.'}
+        saved = save_session_defaults(kind, model, effort)
+        log('phone', f'{kind} defaults set from the phone: model {saved["model"] or "default"}, effort {saved["effort"] or "default"}')
+        result = {'ok': True, 'saved': saved, 'applied': False}
+        term = self.find(request.get('tab')) if request.get('tab') else None
+        if term is None or term.kind != kind:
+            return result
+        keys = []
+        if kind == 'claude':
+            keys = ([f'/model {model}'] if model else []) + ([f'/effort {effort}'] if effort else [])
+        elif kind == 'gemini':
+            keys = [f'/model set {model}'] if model else []
+        elif model or effort:
+            keys = ['/model ' + ' '.join(filter(None, [model or (saved['model'] if effort else ''),
+                                                       f'--reasoning={effort}' if effort else '']))]
+        if not keys:
+            return dict(result, note='Saved for new tabs. The open tab keeps its model.')
+        if term.deferred or not term.ready:
+            return dict(result, note='Saved for new tabs. This tab is paused, so it keeps its model.')
+        rows = self.lines(term, 40)
+        if getattr(term, 'typed', 0) or screen_alert(rows) or not idle_prompt(rows, kind):
+            return dict(result, note='Saved for new tabs. The open tab is busy or has unsent text, so it was not switched.')
+        term.input_at, typed = time.time(), getattr(term, 'typed', 0)
+        log('phone', f'switching a {kind} tab from the phone')
+
+        def step(enter=False):
+            if term.page.get_parent() is None or term.deferred or not term.ready:
+                return False
+            # The command, then Enter on its own: arriving together, Codex reads them as one paste and Enter as a newline.
+            term.feed_child(b'\r' if enter else keys.pop(0).encode())
+            term.typed = typed  # A setting from the phone is not a draft.
+            if not enter:
+                GLib.timeout_add(SETTING_ENTER, step, True)
+            elif keys:
+                GLib.timeout_add(1500, step)  # Let the CLI finish the first command before the next.
+            return False
+        step()
+        return dict(result, applied=True)
+
+    def password(self, request):
+        """Type a password into a tab, only while its last line is a password prompt. Never logged or kept."""
+        term, text = self.find(request.get('tab')), request.get('text')
+        if term is None:
+            return {'error': 'That tab was closed in Nocturne.', 'closed': True}
+        if not isinstance(text, str) or '\n' in text or '\r' in text or len(text) > 512:
+            return {'error': 'That is not a password.'}
+        alert = term.ready and not term.deferred and screen_alert(self.lines(term, 40))
+        if not alert or alert['type'] != 'password':
+            return {'error': 'That tab is no longer asking for a password.'}
+        term.input_at = time.time()
+        term.typed = 0
+        term.feed_child(text.encode() + b'\r')
+        log('phone', 'a password prompt was answered from the phone')
+        return {'ok': True}
+
+    def approve(self, request):
+        return self.window.phone_answer_approval(request.get('id'), request.get('allow') is True)
+
 
 def codex_threads(since):
     """(id, cwd, started) for each Codex rollout written since `since`. Codex writes a rollout once the first message is sent."""
@@ -888,15 +3352,26 @@ def agent_command(record):
         return shlex.join([command, *args, *(['-n', record['name']] if record['name'] else [])])
     if record['kind'] == 'codex' and record['id']:
         return shlex.join([command, 'resume', record['id']])
+    if record['kind'] == 'gemini':
+        # Gemini takes an id up front too (--session-id) and resumes one by it once it holds something to resume.
+        if not record['id']:
+            record['id'] = str(uuid.uuid4())
+        return shlex.join([command, '--resume' if gemini_resumable(record['id']) else '--session-id', record['id']])
     return command
 
-# Skills and hooks for the Claude and Codex sessions Nocturne starts. They ship in assets/cli and are handed to each
+# Skills and hooks for the Claude, Codex and Gemini sessions Nocturne starts. They ship in assets/cli and are handed to each
 # CLI on its command line (Claude: --add-dir and --settings, Codex: -c), so nothing goes into ~/.claude or ~/.codex
-# settings. The one exception is Codex's $ menu, which only lists its own skills folder: it gets links into the app.
+# settings. The exceptions: Codex's $ menu, which only lists its own skills folder (it gets links into the app), and
+# Gemini, which has no per-session way to take hooks, commands or skills (its system settings file is refused unless root
+# owns the folder): they come as an extension, a folder under cli/ that ~/.gemini/extensions/nocturne points to.
 APP_SKILLS = ASSETS / 'cli' / '.claude' / 'skills'
+CHROME_MCP_PACKAGE = 'chrome-devtools-mcp@1.12.0'
 HOOK_SCRIPT = ASSETS / 'cli' / 'hooks' / 'nocturne_hook.py'
 HOOK_EVENTS = (('SessionStart', 'session-start', 30), ('UserPromptSubmit', 'prompt', 30), ('PreToolUse', 'pre-tool', 150),
                ('PostToolUse', 'post-tool', 30), ('Stop', 'stop', 30))  # PreToolUse waits for an approval in Nocturne (Codex).
+# Claude only: it tells the phone a permission prompt is up. Codex has no such event, and its hook list stays as it is,
+# because Codex trusts hooks by their commands and a new one would ask the user to review them again.
+CLAUDE_HOOK_EVENTS = HOOK_EVENTS + (('PermissionRequest', 'permission', 10),)
 SKILL_SAMPLES = {
     'nocturne-init-feature': ['trace Google login from the sign-in button to the session cookie',
                               'what calls the checkout API handler, and which branch runs here?'],
@@ -904,12 +3379,17 @@ SKILL_SAMPLES = {
     'nocturne-remember': ['no Redis in the local environment', 'Tiger means the finops-crystal-lens frontend', 'forget no-redis-locally'],
     'nocturne-debugging': ['the Save button on Account settings does nothing', "TypeError: cannot read 'id' of undefined on the orders page"],
     'nocturne-impact-check': ['', 'before changing fetchUser to return null'],
+    'nocturne-rules': ['avoid using any in types', 'no console.log in src, use the logger', 'list', 'remove no-any-types'],
+    'nocturne-review': ['https://github.com/owner/repo/pull/42', 'https://github.com/owner/repo/pull/42 deep',
+                        'https://github.com/owner/repo/pull/42 publish'],
 }
-# Nothing is loaded at session start. The automatic steps are hooks: the impact check before and after every edit,
-# the session's own reports again after a compact, and report upkeep at a turn's end.
-SKILL_AUTOMATIC = {'nocturne-impact-check': 'Also runs by itself before and after every file edit, from its hook, so a change does not break the code that uses it.',
+# Scope lock loads with each prompt before edit checks; a prompted edit proceeds normally.
+# Flow reports reload after a compact, and report upkeep runs at turn end.
+SKILL_AUTOMATIC = {'nocturne-impact-check': 'Its hook lists affected code before and after direct edits. Run behavior tests too: a reference list cannot catch every UI interaction.',
                    'nocturne-re-init-feature': "After a compact, the session's own reports are also loaded again by themselves.",
-                   'nocturne-init-feature': 'At the end of a turn, a report whose cited files changed is updated by itself.'}
+                   'nocturne-init-feature': 'At the end of a turn, a report whose cited files changed is updated by itself.',
+                   'nocturne-rules': 'Rules load when a session starts. At the end of every turn the lines it added are reviewed '
+                                     'against them, and a broken rule sends the agent back to fix it.'}
 _hooklib = None
 
 
@@ -939,7 +3419,7 @@ def agent_tools():
     except (OSError, ValueError):
         config = {}
     config = config if isinstance(config, dict) else {}
-    for key, empty in (('skills', {}), ('hooks', {}), ('rules', []), ('protected_branches', [])):
+    for key, empty in (('skills', {}), ('hooks', {}), ('rules', []), ('agent_rules', []), ('protected_branches', [])):
         if not isinstance(config.get(key), type(empty)):
             config[key] = empty
     return config
@@ -954,6 +3434,14 @@ def save_agent_tools(config):
 
 def codex_home():
     return Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
+
+
+def browser_mcp_command():
+    """The separately installed Chrome DevTools server, with an isolated browser per agent session."""
+    data = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share')))
+    script = data / 'nocturne/chrome-devtools/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js'
+    node = shutil.which('node', path=shell_path())
+    return [str(Path(node).resolve()), str(script), '--isolated', '--no-usage-statistics'] if node and script.is_file() else None
 
 
 def link_codex_skills(enabled):
@@ -981,6 +3469,85 @@ def link_codex_skills(enabled):
     return linked
 
 
+GEMINI_EXTENSION = 'nocturne'
+# Gemini's hook events, in the order of HOOK_EVENTS' Nocturne names (its PreCompress fires after every turn, so it says nothing).
+GEMINI_HOOK_EVENTS = (('SessionStart', 'session-start', 30), ('BeforeAgent', 'prompt', 30), ('BeforeTool', 'pre-tool', 150),
+                      ('AfterTool', 'post-tool', 30), ('AfterAgent', 'stop', 30))
+
+
+def gemini_extension_dir():
+    return cli_dir() / 'gemini-extension'
+
+
+def gemini_hook_command(event):
+    """A Gemini hook runs in every Gemini session of the user once the extension is installed, so it does its work only
+    where Nocturne started the session (NOCTURNE_HOOK is in its environment) and answers `{}` anywhere else."""
+    return f'if [ -n "$NOCTURNE_HOOK" ]; then exec "$NOCTURNE_HOOK_PYTHON" "$NOCTURNE_HOOK" {event} gemini; else echo \'{{}}\'; fi'
+
+
+def gemini_skill_command(name, description):
+    """The slash command that runs a Nocturne skill in Gemini, which has no /skill-name of its own: it asks Gemini to
+    activate the skill (that also lets it read the skill's own files) and hands over what was typed after the command."""
+    text = (f'Activate the `{name}` skill (call the activate_skill tool with that name) and follow it for this request. '
+            'Arguments: {{args}}')
+    return f'description = {json.dumps(one_line(description or name, 120), ensure_ascii=False)}\nprompt = {json.dumps(text)}\n'
+
+
+def prepare_gemini_extension(enabled):
+    """Write the folder Gemini loads as the `nocturne` extension (hooks, one slash command and one skill per enabled app
+    skill) and point ~/.gemini/extensions/nocturne at it, as `gemini extensions link` does. Only files that changed are
+    rewritten. Returns False when an extension of that name is not ours: it is left alone."""
+    root = gemini_extension_dir()
+    manifest = {'name': GEMINI_EXTENSION, 'version': '1.0.0', 'description': 'Nocturne Terminal: its hooks, rules and skills in the Gemini sessions it starts.'}
+    hooks = {'hooks': {name: [{'matcher': '.*', 'hooks': [{'type': 'command', 'name': 'nocturne', 'command': gemini_hook_command(event),
+                                                          'timeout': timeout * 1000}]}] if name.endswith('Tool') else
+                       [{'hooks': [{'type': 'command', 'name': 'nocturne', 'command': gemini_hook_command(event), 'timeout': timeout * 1000}]}]
+                       for name, event, timeout in GEMINI_HOOK_EVENTS}}
+    files = {'gemini-extension.json': json.dumps(manifest, indent=2) + '\n', 'hooks/hooks.json': json.dumps(hooks, indent=2) + '\n'}
+    for source in sorted(APP_SKILLS.iterdir()) if APP_SKILLS.is_dir() else []:
+        if source.name not in enabled:
+            continue
+        fields = hooklib().frontmatter(hooklib().read_head(source / 'SKILL.md'))
+        files[f'commands/{source.name}.toml'] = gemini_skill_command(source.name, fields.get('description', ''))
+        for path in source.rglob('*'):
+            if path.is_file():
+                files[f'skills/{source.name}/{path.relative_to(source).as_posix()}'] = path
+    wanted = {root / name for name in files}
+    for name, content in files.items():
+        target = root / name
+        data = content.read_bytes() if isinstance(content, Path) else content.encode()
+        if not target.is_file() or target.read_bytes() != data:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+    for stale in [p for folder in ('commands', 'skills', 'hooks') for p in (root / folder).rglob('*') if p.is_file()] if root.is_dir() else []:
+        if stale not in wanted:
+            stale.unlink()
+    for folder in sorted((p for p in root.rglob('*') if p.is_dir()), key=lambda p: len(p.parts), reverse=True) if root.is_dir() else []:
+        if not any(folder.iterdir()):
+            folder.rmdir()
+    link = gemini_home() / 'extensions' / GEMINI_EXTENSION / '.gemini-extension-install.json'
+    try:
+        current = json.loads(link.read_text())
+    except (OSError, ValueError):
+        current = None
+    if current is not None and not (isinstance(current, dict) and current.get('type') == 'link'
+                                    and str(current.get('source', '')).endswith('gemini-extension')):
+        return False  # Someone else's extension is named nocturne.
+    if current != {'source': str(root), 'type': 'link'}:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.write_text(json.dumps({'source': str(root), 'type': 'link'}, indent=2))
+    return True
+
+
+def gemini_extension_linked():
+    """Whether Gemini loads Nocturne's extension (so its hooks run: the prompt marker, approvals, the turn's end)."""
+    try:
+        return json.loads((gemini_home() / 'extensions' / GEMINI_EXTENSION / '.gemini-extension-install.json').read_text()).get('source') \
+            == str(gemini_extension_dir())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def sync_skills(enabled):
     """The enabled skills, copied into the folder Claude is given with --add-dir. Files are only rewritten when they
     changed, so a running session can always read the skill it is using."""
@@ -1005,19 +3572,29 @@ def sync_skills(enabled):
     return root
 
 
-def prepare_agent_tools():
-    """Get the skills and the hook settings ready for a new Claude or Codex session. Returns the Claude settings file."""
+def prepare_agent_tools(kind=None):
+    """Get the skills and the hook settings ready for a new Claude, Codex or Gemini session (`kind`: only Gemini's
+    extension is written into its own folder, and only for a Gemini session). Returns the Claude settings file."""
     config = agent_tools()
     names = [p.name for p in sorted(APP_SKILLS.iterdir())] if APP_SKILLS.is_dir() else []
     enabled = {name for name in names if config['skills'].get(name, True) is not False}
     sync_skills(enabled)
     link_codex_skills(enabled)
+    if kind == 'gemini' and not prepare_gemini_extension(enabled):
+        log('gemini', 'an extension named nocturne already exists and is not Nocturne\'s: its hooks stay off')
     run = lambda event: f'{shlex.quote(sys.executable)} {shlex.quote(str(HOOK_SCRIPT))} {event} claude'
     settings = {'hooks': {name: [{**({'matcher': '*'} if name.endswith('ToolUse') else {}),
                                   'hooks': [{'type': 'command', 'command': run(event), 'timeout': timeout}]}]
-                          for name, event, timeout in HOOK_EVENTS}}
+                          for name, event, timeout in CLAUDE_HOOK_EVENTS}}
     path = cli_dir() / 'claude-settings.json'
     path.write_text(json.dumps(settings, indent=2))
+    return path
+
+
+def browser_mcp_config(command):
+    """Session-local Claude MCP config; no global agent or project settings are changed."""
+    path = cli_dir() / 'chrome-devtools-mcp.json'
+    private_json(path, {'mcpServers': {'chrome-devtools': {'command': command[0], 'args': command[1:]}}})
     return path
 
 
@@ -1049,30 +3626,341 @@ def shadowing_skills():
     return sorted(found)
 
 
+# Model and effort, chosen on the phone (Settings): saved as the default for new tabs, and switched in the tab on screen.
+CLAUDE_MODELS = (('', 'Default', "Claude Code's own default model"), ('fable', 'Fable', 'The most capable model'),
+                 ('opus', 'Opus', 'Strong reasoning for complex work'), ('sonnet', 'Sonnet', 'Fast and capable for everyday work'),
+                 ('haiku', 'Haiku', 'The fastest, for quick tasks'))
+GEMINI_MODELS = (('', 'Default', "Gemini CLI's own default model"), ('auto', 'Auto', 'Picks Pro or Flash for each task'),
+                 ('pro', 'Pro', 'The most capable, for complex work'), ('flash', 'Flash', 'Fast and capable for everyday work'),
+                 ('flash-lite', 'Flash Lite', 'The fastest, for quick tasks'))  # `gemini -m` and `/model set`; Gemini has no effort setting.
+CLAUDE_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')  # `claude --effort` and `/effort`.
+CODEX_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+SETTING_VALUE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}')
+SETTING_ENTER = 500  # ms between a typed /model and its Enter.
+SKILLS_TTL = 300  # Seconds a tab's skill list is reused; Codex's own list takes a few seconds to read.
+SKILL_CACHE = {}
+
+
+def claude_home():
+    return Path(os.environ.get('CLAUDE_CONFIG_DIR', str(Path.home() / '.claude')))
+
+
+def codex_models():
+    """The models Codex offers in its /model menu, from its own cache (only read), each with its reasoning levels."""
+    try:
+        data = json.loads((codex_home() / 'models_cache.json').read_text())
+    except (OSError, ValueError):
+        data = {}
+    models = []
+    for model in data.get('models') or [] if isinstance(data, dict) else []:
+        if isinstance(model, dict) and model.get('visibility') == 'list' and SETTING_VALUE.fullmatch(str(model.get('slug') or '')):
+            levels = [level.get('effort') for level in model.get('supported_reasoning_levels') or [] if isinstance(level, dict)]
+            models.append({'id': model['slug'], 'label': str(model.get('display_name') or model['slug']),
+                           'description': one_line(str(model.get('description') or ''), 160),
+                           'efforts': [e for e in levels if isinstance(e, str) and SETTING_VALUE.fullmatch(e)]})
+    return models
+
+
+LIVE_TAIL = 400_000  # Bytes read from the end of a conversation file to find the model it last used.
+
+
+def model_label(kind, model):
+    """A model id as the CLIs name it on screen: claude-opus-4-8 is Opus 4.8, gemini-2.5-pro is Gemini 2.5 Pro."""
+    if kind == 'claude':
+        found = re.fullmatch(r'claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[.*\])?', model)
+        if found:
+            return f'{found[1].title()} {found[2]}' + (f'.{found[3]}' if found[3] else '') + (' (1M)' if found[4] == '[1m]' else '')
+        return model.split('[')[0].title() + (' (1M)' if model.endswith('[1m]') else '')
+    if kind == 'codex':
+        return next((m['label'] for m in codex_models() if m['id'] == model), model)
+    found = re.fullmatch(r'gemini-([\d.]+)-([a-z-]+?)(?:-preview.*)?', model)
+    return f'Gemini {found[1]} {found[2].replace("-", " ").title()}' if found else model.replace('-', ' ').title() if model == 'auto' else model
+
+
+def model_match(kind, model):
+    """Which row of the Settings model list a model id is (its alias, or the Codex slug), '' when none is."""
+    if kind == 'codex':
+        return model if any(m['id'] == model for m in codex_models()) else ''
+    aliases = [i for i, *_ in (CLAUDE_MODELS if kind == 'claude' else GEMINI_MODELS) if i]
+    return next((a for a in sorted(aliases, key=len, reverse=True) if a in model.split('[')[0]), '')
+
+
+def last_model_used(kind, path):
+    """(model, effort) of the newest turn in a conversation file: Claude's replies name their model, Codex writes a
+    turn_context for each turn, Gemini's replies carry theirs. ('', '') when the file says none."""
+    try:
+        lines = tail_lines(path, LIVE_TAIL)
+    except OSError:
+        return '', ''
+    for line in reversed(lines):
+        if '"model"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if kind == 'claude':
+            message = record.get('message')
+            model = message.get('model') if isinstance(message, dict) else None
+            if isinstance(model, str) and model and not model.startswith('<'):
+                return model, ''
+        elif kind == 'codex' and record.get('type') == 'turn_context' and isinstance(record.get('payload'), dict):
+            payload = record['payload']
+            if isinstance(payload.get('model'), str) and payload['model']:
+                effort = payload.get('effort') or payload.get('reasoning_effort')
+                return payload['model'], effort if isinstance(effort, str) else ''
+        elif kind == 'gemini' and record.get('type') == 'gemini' and isinstance(record.get('model'), str) and record['model']:
+            return record['model'], ''
+    return '', ''
+
+
+def cli_model_config(kind, model=None):
+    """(model, effort) a CLI uses when nothing names one, from its own settings file (only read)."""
+    try:
+        if kind == 'codex':
+            import tomllib
+            data = tomllib.loads((codex_home() / 'config.toml').read_text())
+            model, effort = data.get('model'), data.get('model_reasoning_effort')
+        elif kind == 'claude':
+            data = json.loads((claude_home() / 'settings.json').read_text())
+            model = model or data.get('model')
+            per_model = data.get('modelSettings')
+            per_model = per_model.get(model) if isinstance(per_model, dict) and isinstance(per_model.get(model), dict) else {}
+            effort = per_model.get('effortLevel') or data.get('effortLevel')
+        else:
+            data = json.loads((gemini_home() / 'settings.json').read_text())
+            model, effort = data.get('model'), ''
+            model = model.get('name') if isinstance(model, dict) else model
+    except (OSError, ValueError, AttributeError):
+        return '', ''
+    return model if isinstance(model, str) else '', effort if isinstance(effort, str) else ''
+
+
+def live_setting(kind, term=None):
+    """The model and effort a CLI is using now, as it says itself: the newest turn of the tab's own conversation, else what
+    a new tab would start with (the phone's saved choice, then the CLI's settings). None when nothing says."""
+    saved = session_defaults(kind)
+    path = bridge_file(kind, term.session.get('id')) if term is not None else None
+    model, effort = last_model_used(kind, path) if path else ('', '')
+    ran = bool(model)
+    model = model or saved['model']
+    config_model, config_effort = cli_model_config(kind, model or None)
+    model = model or config_model
+    if kind == 'claude' and ran:
+        effort = cli_model_config(kind, model)[1]  # Claude's replies don't name the effort: its settings keep it per model.
+    effort = effort or ('' if ran else saved['effort']) or config_effort
+    if not model and not effort:
+        return None
+    return {'model': model, 'label': model_label(kind, model) if model else '', 'match': model_match(kind, model) if model else '',
+            'effort': effort if kind != 'gemini' else ''}
+
+
+def agent_settings(kind, term=None):
+    """What the phone's Settings shows for Claude, Codex or Gemini: the saved default, the choices, and what the tab's
+    CLI is really using now (`live`)."""
+    result = agent_choices(kind)
+    result['live'] = live_setting(kind, term)
+    return result
+
+
+def agent_choices(kind):
+    saved = session_defaults(kind)
+    if kind == 'gemini':
+        return {'model': saved['model'], 'effort': '', 'models': [{'id': i, 'label': label, 'description': text, 'efforts': []}
+                                                                  for i, label, text in GEMINI_MODELS], 'efforts': []}
+    if kind == 'claude':
+        models = [{'id': i, 'label': label, 'description': text, 'efforts': list(CLAUDE_EFFORTS)} for i, label, text in CLAUDE_MODELS]
+        efforts = list(CLAUDE_EFFORTS)
+    else:
+        models = [{'id': '', 'label': 'Default', 'description': "Codex's own default model", 'efforts': list(CODEX_EFFORTS)}] + codex_models()
+        efforts = sorted({e for m in models for e in m['efforts']}, key=lambda e: (CLAUDE_EFFORTS + ('minimal',)).index(e)
+                         if e in CLAUDE_EFFORTS + ('minimal',) else 99) or list(CODEX_EFFORTS)
+    return {'model': saved['model'], 'effort': saved['effort'], 'models': models, 'efforts': efforts}
+
+
+def session_defaults(kind):
+    """The model and effort new Claude, Codex or Gemini tabs start with ('' = the CLI's own default), from agent-tools.json."""
+    saved = agent_tools().get('session_defaults')
+    saved = saved.get(kind) if isinstance(saved, dict) else None
+    saved = saved if isinstance(saved, dict) else {}
+    return {key: saved[key] if isinstance(saved.get(key), str) and SETTING_VALUE.fullmatch(saved[key]) else ''
+            for key in ('model', 'effort')}
+
+
+def save_session_defaults(kind, model=None, effort=None):
+    config = agent_tools()
+    defaults = config.get('session_defaults') if isinstance(config.get('session_defaults'), dict) else {}
+    entry = dict(session_defaults(kind))
+    for key, value in (('model', model), ('effort', effort)):
+        if value is not None:
+            entry[key] = value
+    defaults[kind] = entry
+    config['session_defaults'] = defaults
+    save_agent_tools(config)
+    return entry
+
+
+def default_launch_args(kind, command):
+    """--model / effort for a brand-new Claude, Codex or Gemini session. A resumed conversation keeps its own, and a command
+    that already names a model (Fix with AI, the gateway) keeps that."""
+    words = command.split()
+    if kind == 'claude':
+        new = '--session-id' in words and '--resume' not in words and '--model' not in words
+    elif kind == 'gemini':
+        new = '--session-id' in words and '--resume' not in words and '-m' not in words and '--model' not in words
+    else:
+        new = kind == 'codex' and 'resume' not in words and '-m' not in words and '--model' not in words
+    if not new:
+        return []
+    saved = session_defaults(kind)
+    if kind == 'gemini':
+        return ['-m', saved['model']] if saved['model'] else []
+    if kind == 'claude':
+        return [*(['--model', saved['model']] if saved['model'] else []), *(['--effort', saved['effort']] if saved['effort'] else [])]
+    return [*(['-m', saved['model']] if saved['model'] else []),
+            *(['-c', f'model_reasoning_effort="{saved["effort"]}"'] if saved['effort'] else [])]
+
+
+def idle_prompt(rows, kind):
+    """Whether the CLI shows its own empty prompt, waiting for input, and nothing over it: Claude's input box (a ❯ line
+    between two rules, as the last box on screen), Codex's composer (a › line above its footer with "? for shortcuts"),
+    Gemini's (a "> Type your message" line above its footer).
+    A menu, a dialog (Codex's hooks review) or a running turn fails it, so a typed /model never lands in one."""
+    rows = [row.rstrip() for row in rows if row.strip()][-8:]
+    if any('esc to interrupt' in row or 'esc to cancel' in row.lower() for row in rows):
+        return False
+    if kind == 'gemini':
+        # Its empty input box: a "> Type your message" line between half-block rules, above the footer with the workspace.
+        return any(re.match(r'^\s*>\s+Type your message', row) for row in rows[-5:]) and any('workspace (/directory)' in row for row in rows[-3:])
+    if kind == 'claude':
+        rules = [i for i, row in enumerate(rows) if re.fullmatch(r'\s*[─━]{20,}.*', row)]
+        return len(rules) >= 2 and any(re.match(r'^❯(\s|$)', rows[i]) for i in range(rules[-2] + 1, rules[-1])) \
+            and rules[-1] - rules[-2] == 2
+    return any(re.match(r'^›(\s|$)', row) for row in rows[-4:]) and '? for shortcuts' in rows[-1]
+
+
+def skill_entry(path, source, name=None):
+    fields = hooklib().frontmatter(hooklib().read_head(path))
+    name = fields.get('name') or name or path.parent.name
+    return {'name': name, 'description': one_line(fields.get('description', ''), 200), 'source': source} \
+        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9:_.-]{0,79}', name) else None
+
+
+def folder_skills(root, source):
+    found = []
+    for entry in sorted(root.iterdir()) if root.is_dir() else []:
+        skill = entry / 'SKILL.md'
+        if not entry.name.startswith('.') and skill.is_file() and (item := skill_entry(skill, source, entry.name)):
+            found.append(item)
+    return found
+
+
+def app_skill_list():
+    enabled = agent_tools()['skills']
+    return [s for s in folder_skills(APP_SKILLS, 'Nocturne') if enabled.get(s['name'], True) is not False]
+
+
+def claude_skills(project):
+    """The skills a Claude Code session can run, as `/name`: Nocturne's (from --add-dir), the user's own, the project's,
+    and the account's synced skills (the newest synced folder; Claude lists them by their plain name)."""
+    home = claude_home() / 'skills'
+    synced = [d for d in (home / 'synced').iterdir() if d.is_dir()] if (home / 'synced').is_dir() else []
+    newest = max(synced, key=lambda d: d.stat().st_mtime, default=None)
+    found = app_skill_list() + folder_skills(home, 'Personal') + (folder_skills(Path(project) / '.claude' / 'skills', 'Project')
+                                                                 if project else []) + (folder_skills(newest, 'Account') if newest else [])
+    return unique_skills(found)
+
+
+def codex_skills(project):
+    """The skills a Codex session can run, as `$name`: Codex's own list (`codex debug prompt-input`, which calls no model),
+    minus other apps' copies of Nocturne's skills, plus Nocturne's (Codex leaves skills it may not pick itself out of it)."""
+    try:
+        out = subprocess.run(['codex', 'debug', 'prompt-input'], cwd=project or str(Path.home()), capture_output=True,
+                             text=True, timeout=30, env=dict(os.environ, PATH=shell_path() or os.environ.get('PATH', ''))).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ''
+    listed = parse_codex_skills(out)
+    shadowed = set(shadowing_skills())
+    return unique_skills(app_skill_list() + [s for s in listed if s['name'] not in shadowed])
+
+
+def parse_codex_skills(out):
+    """The skills in `codex debug prompt-input`'s output (JSON, so its newlines are escaped): the "Available skills"
+    entries, each `- name: description (file: …)`. Tools listed after them have no file and are left out."""
+    block = out.split('### Available skills', 1)[1] if '### Available skills' in out else ''
+    block = block.replace('\\n', '\n').split('</skills_instructions>', 1)[0]
+    return [{'name': match[1], 'description': one_line(match[2], 200), 'source': 'Plugin' if ':' in match[1] else 'Codex'}
+            for match in re.finditer(r'^- ([A-Za-z0-9][A-Za-z0-9:_.-]{0,79}): (.*?) \(file: [^)]*\)\s*$', block, re.M)]
+
+
+def gemini_commands(root, source):
+    """Gemini's custom slash commands in a `commands` folder: foo.toml is /foo, sub/foo.toml is /sub:foo."""
+    found = []
+    for path in sorted(root.rglob('*.toml')) if root.is_dir() else []:
+        name = ':'.join(path.relative_to(root).with_suffix('').parts)
+        try:
+            import tomllib
+            description = tomllib.loads(path.read_text()).get('description', '')
+        except (OSError, ValueError, ImportError):
+            description = ''
+        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9:_.-]{0,79}', name):
+            found.append({'name': name, 'description': one_line(str(description), 200), 'source': source})
+    return found
+
+
+def gemini_skills(project):
+    """What a Gemini session can run as `/name`: Nocturne's skills (the extension's commands), then the user's own commands
+    and the project's. Gemini's own skills are activated by the model, not typed, so they are not listed."""
+    return unique_skills(app_skill_list() + gemini_commands(gemini_home() / 'commands', 'Personal')
+                         + (gemini_commands(Path(project) / '.gemini' / 'commands', 'Project') if project else []))
+
+
+def unique_skills(found):
+    seen, result = set(), []
+    for skill in found:
+        if skill and skill['name'] not in seen:
+            seen.add(skill['name'])
+            result.append(skill)
+    return result
+
+
 def agent_launch(kind, command, gateway=None):
     """The agent's command with Nocturne's skills and hooks attached. Codex names the hook only through environment
     variables (agent_env), which keeps its -c values free of paths."""
-    if kind not in ('claude', 'codex'):
+    if kind not in ('claude', 'codex', 'gemini'):
         return command
     if not HOOK_SCRIPT.is_file():
         if gateway:
             raise ValueError('Nocturne hooks are missing; repair the installation before starting a gateway agent.')
         return command
     try:
-        settings = prepare_agent_tools()
+        settings = prepare_agent_tools(kind)
     except OSError:
         if gateway:
             raise
         return command
+    browser = browser_mcp_command()
+    defaults = [] if gateway else default_launch_args(kind, command)
     if kind == 'claude':
         if gateway:
             data = json.loads(settings.read_text())
             data['env'] = gateway_environment(kind, *gateway)
             settings = cli_dir() / 'gateway-sessions' / f'{uuid.uuid5(uuid.NAMESPACE_URL, gateway[1]["name"])}.json'
             private_json(settings, data)
-        extra = ['--add-dir', str(cli_dir() / 'skills'), '--settings', str(settings)]
+        extra = ['--add-dir', str(cli_dir() / 'skills'), '--settings', str(settings), *defaults]
+        if browser:
+            extra += ['--mcp-config', str(browser_mcp_config(browser))]
+    elif kind == 'gemini':
+        extra = defaults  # Hooks, commands and skills come with the extension; Gemini runs inline unless its settings say otherwise.
     else:
         extra = ['-c', 'features.hooks=true', '-c', 'features.memories=false']  # Codex's own memory is global; projects use theirs.
+        extra += CODEX_CLASSIC  # Inline, like Claude's CLAUDE_CLASSIC: the history reaches the terminal for the phone's mirror.
+        extra += defaults
+        if browser:
+            extra += ['-c', 'mcp_servers.chrome-devtools.command=' + json.dumps(browser[0]),
+                      '-c', 'mcp_servers.chrome-devtools.args=' + json.dumps(browser[1:])]
         shadowed = shadowing_skills()
         if shadowed:  # Another app's copies of Nocturne's skills would be picked instead of ours; off for this session only.
             extra += ['-c', 'skills.config=[' + ','.join(f'{{name="{name}",enabled=false}}' for name in shadowed) + ']']
@@ -1543,13 +4431,98 @@ def native_tools():
         return {'type': 'function', 'function': {'name': name, 'description': description,
                 'parameters': {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}}}
     string = {'type': 'string'}
-    return [tool('list_files', 'List a project directory.', {'path': string}, ['path']),
+    tools = [tool('list_files', 'List a project directory.', {'path': string}, ['path']),
             tool('read_file', 'Read project text with line numbers; read before editing.',
                  {'path': string, 'start_line': {'type': 'integer'}, 'line_count': {'type': 'integer'}}, ['path']),
             tool('edit_file', 'Replace one unique exact string in an existing file. Impact checks may ask you to review and reissue before execution.',
                  {'path': string, 'old_string': string, 'new_string': string}, ['path', 'old_string', 'new_string']),
             tool('write_file', 'Create a new project file. Existing files must use edit_file.', {'path': string, 'content': string}, ['path', 'content']),
             tool('run_shell', 'Run a shell command in the project after user confirmation; timeout 60 seconds.', {'command': string}, ['command'])]
+    if browser_mcp_command():
+        tools += [tool('browser_tools', 'List Chrome DevTools MCP browser tools. Pass a name for one tool’s full argument schema.', {'name': string}, []),
+                  tool('browser_call', 'Call a Chrome DevTools MCP browser tool. Use browser_tools first for its name and argument schema. The browser uses an isolated temporary Chrome profile.',
+                       {'name': string, 'arguments_json': string}, ['name', 'arguments_json'])]
+    return tools
+
+
+class BrowserMCP:
+    """A small stdio MCP client for Nocturne Agent; the CLI agents use their own MCP clients."""
+    def __init__(self, owner, command):
+        import select
+        self.select = select
+        self.owner = owner
+        self.process = subprocess.Popen(command, cwd=owner.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+        with owner.process_lock:
+            owner.processes.add(self.process)
+        self.buffer = b''
+        self.serial = 0
+        self.tools = None
+        try:
+            self.request('initialize', {'protocolVersion': '2025-03-26', 'capabilities': {},
+                                        'clientInfo': {'name': 'Nocturne Terminal', 'version': '1.0'}}, timeout=30)
+            self.send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        except BaseException:
+            self.close()
+            raise
+
+    def send(self, message):
+        self.process.stdin.write((json.dumps(message) + '\n').encode())
+        self.process.stdin.flush()
+
+    def request(self, method, params=None, timeout=120):
+        self.serial += 1
+        serial = self.serial
+        self.send({'jsonrpc': '2.0', 'id': serial, 'method': method, 'params': params or {}})
+        deadline = time.monotonic() + timeout
+        while True:
+            self.owner.check_cancel()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'Chrome DevTools {method} timed out.')
+            while b'\n' in self.buffer:
+                line, self.buffer = self.buffer.split(b'\n', 1)
+                if not line:
+                    continue
+                message = json.loads(line)
+                if message.get('id') != serial:
+                    continue  # MCP notifications may arrive between responses.
+                if 'error' in message:
+                    raise RuntimeError(str(message['error'].get('message', 'Chrome DevTools MCP failed.')))
+                return message.get('result', {})
+            if self.select.select([self.process.stdout], [], [], .05)[0]:
+                chunk = os.read(self.process.stdout.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError('Chrome DevTools MCP exited before replying.')
+                self.buffer += chunk
+                if len(self.buffer) > 8_000_000:
+                    raise RuntimeError('Chrome DevTools MCP response is too large.')
+
+    def list_tools(self):
+        if self.tools is None:
+            self.tools = {item['name']: item for item in self.request('tools/list').get('tools', [])}
+        return self.tools
+
+    def call(self, name, arguments):
+        if name not in self.list_tools():
+            raise ValueError('Unknown Chrome DevTools tool. Call browser_tools first.')
+        result = self.request('tools/call', {'name': name, 'arguments': arguments})
+        parts = [item.get('text', '') if item.get('type') == 'text' else
+                 '[Image returned; ask the tool to save it to a file if you need the image data.]'
+                 if item.get('type') == 'image' else '[Unsupported MCP content]'
+                 for item in result.get('content', [])]
+        output = '\n'.join(parts)
+        return ('Chrome DevTools error: ' if result.get('isError') else '') + output[:24000]
+
+    def close(self):
+        with self.owner.process_lock:
+            kill_process_group(self.process)
+            self.process.wait()
+            self.owner.processes.discard(self.process)
+        for stream in (self.process.stdin, self.process.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 class NocturneAgent:
@@ -1565,6 +4538,7 @@ class NocturneAgent:
         self.turn_lock = threading.Lock()
         self.process_lock = threading.Lock()
         self.processes = set()
+        self.browser = None
         self.cancel_event = threading.Event()
         self.deadline = None
         self.turn_timeout, self.request_timeout, self.hook_timeout = 900, 120, 120
@@ -1617,6 +4591,9 @@ class NocturneAgent:
         with self.process_lock:
             for process in self.processes:
                 kill_process_group(process)
+        if self.browser is not None:
+            self.browser.close()
+            self.browser = None
 
     @contextmanager
     def child(self, argv, cleanup=False, **kwargs):
@@ -1729,6 +4706,29 @@ class NocturneAgent:
             raise AgentRuntimeError('Tools are disabled for this conversational message.')
         if not isinstance(args, dict):
             raise ValueError('Tool arguments must be an object.')
+        if name in ('browser_tools', 'browser_call'):
+            if self.browser is not None and self.browser.process.poll() is not None:
+                self.browser.close()
+                self.browser = None
+            if self.browser is None:
+                command = browser_mcp_command()
+                if not command:
+                    raise ValueError('Chrome DevTools MCP is not installed. Install it into Nocturne’s browser runtime.')
+                self.browser = BrowserMCP(self, command)
+            self.publish('tool', {'name': name, 'detail': args.get('name', 'Chrome DevTools')})
+            available = self.browser.list_tools()
+            if name == 'browser_tools':
+                selected = args.get('name')
+                if selected:
+                    if selected not in available:
+                        raise ValueError('Unknown Chrome DevTools tool.')
+                    return json.dumps(available[selected], ensure_ascii=False)[:24000]
+                return '\n'.join(f'{key}: {value.get("description", "").splitlines()[0]}'
+                                 for key, value in available.items())[:24000]
+            arguments = json.loads(args['arguments_json'])
+            if not isinstance(arguments, dict):
+                raise ValueError('Chrome DevTools arguments_json must be a JSON object.')
+            return self.browser.call(args['name'], arguments)
         path = self.project_path(args.get('path', '.')) if name != 'run_shell' else None
         old_bytes = None
         if name == 'edit_file':
@@ -1857,6 +4857,9 @@ class NocturneAgent:
         rules = self.root / 'AGENTS.md'
         if rules.is_file():
             instructions += '\n\nProject instructions:\n' + rules.read_text()
+        shared_rules = hooklib().global_rule_context(agent_tools())
+        if shared_rules:
+            instructions += '\n\n' + shared_rules
         history = [{k: v for k, v in m.items() if not k.startswith('nocturne_')} for m in self.messages
                    if not m.get('nocturne_pending')]
         request = dict(base_url=config['base_url'], token=config['token'], model=self.model,
@@ -2036,7 +5039,9 @@ class NocturneAgent:
         with self.state_lock:
             self.messages[self.task['user_message_index']].pop('nocturne_pending', None)
             self.save()
-        for continued in (False, True):
+        rounds = hooklib().REVIEW_ROUNDS  # The rule review may continue a turn several times; the hook counts and stops it.
+        for round_number in range(rounds + 1):
+            continued = round_number > 0
             paused = self.sdk_run(config)
             if paused:
                 self.publish('text', '\nTurn paused at the SDK step limit. Review the work before continuing.')
@@ -2044,16 +5049,18 @@ class NocturneAgent:
                 return
             self.set_phase('finalizing', tool_call_id=None)
             stop = self.hook('stop', {'stop_hook_active': continued, 'nocturne_conversation': self.task['conversational']})
-            if stop.get('decision') == 'block' and not continued:
+            if stop.get('decision') == 'block' and round_number < rounds:
                 self.append_message({'role': 'system', 'content': stop['reason']})
                 continue
+            if stop.get('systemMessage'):  # The rule review's one-line report, as the CLIs print it.
+                self.publish('impact', stop['systemMessage'])
             self.set_phase('finished', status='completed', finished_at=time.time())
             return
 
 
 class AgentTerminal:
     """Terminal-native composer, transcript, slash menu and selectors. Uses the PTY, never GTK widgets."""
-    COLORS = {'text': '#dedee8', 'muted': '#9a9cb0', 'dim': '#7c7e92', 'accent': '#d18fb9',
+    COLORS = {'text': '#e4e4e7', 'muted': '#a1a1aa', 'dim': '#71717a', 'accent': '#fafafa',
               'ok': '#a6d8a0', 'error': '#ef8195', 'tool': '#8fb7ec', 'check': '#e7ca8b'}
     COMMANDS = [('/model', 'Choose a model'), ('/status', 'Show this session'),
                 ('/help', 'Commands and keyboard shortcuts'), ('/exit', 'Leave the agent')]
@@ -2847,20 +5854,6 @@ def git_state(path):
     return {'repo': True, 'branch': (git_out(path, 'symbolic-ref', '--short', '-q', 'HEAD') or '').strip() or None}
 
 
-def git_overview(path):
-    """Everything the Git screens show: git_state plus flow branches, changes, upstream, remotes and recent commits."""
-    state = git_state(path)
-    if not state['repo']:
-        return state
-    git = lambda *args: run_git(path, *args)
-    state['upstream'] = git('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
-    counts = git('rev-list', '--left-right', '--count', 'HEAD...@{u}') if state['upstream'] else None
-    state['ahead'], state['behind'] = map(int, counts.split()) if counts else (0, 0)
-    state['remotes'] = sorted({tuple(line.split()[:2]) for line in (git('remote', '-v') or '').splitlines() if len(line.split()) >= 2})
-    log = git('log', '-n', '12', '--date=relative', '--format=%h%x1f%D%x1f%s%x1f%ad%x1f%an') or ''
-    state['commits'] = [line.split('\x1f') for line in log.splitlines() if line.count('\x1f') == 4]
-    return state
-
 def git_output(path, *args, ok=(0,)):
     """stdout of a git command that may legitimately exit non-zero (git diff --no-index exits 1 on a difference)."""
     try:
@@ -2923,52 +5916,125 @@ def git_file_diff(path, change):
         return (git_output(path, 'diff', '--cached', '--', change['path']) or '') + (git_output(path, 'diff', '--', change['path']) or '')
     return git_output(path, 'diff', 'HEAD', '-M', '--', *([change['old']] if change['old'] else []), change['path']) or ''
 
-def change_summary(changes):
-    if not changes:
-        return 'clean'
-    added = sum(c['added'] or 0 for c in changes)
-    deleted = sum(c['deleted'] or 0 for c in changes)
-    return f'{len(changes)} file{"s" if len(changes) != 1 else ""} changed  ·  +{added}  −{deleted}'
-
-ICON_IMAGES = []  # (weak image, name, size, scale), redrawn when the appearance changes.
+ICON_IMAGES = []  # (weak image, name, size, scale, toned, color), redrawn when the appearance changes.
 
 
-def icon_pixbuf(name, pixels):
-    """An SVG icon from assets/icons, its stroke colors toned for the current appearance."""
+ICON_PIXBUFS = {}  # (name, pixels, toned, color, light) -> the rendered icon: a style switch redraws every live icon, and a long chat has thousands
+
+
+def icon_pixbuf(name, pixels, toned=True, color=None):
+    """An SVG icon from assets/icons, its stroke colors toned for the current appearance (not on the purple chrome).
+    `color` draws every stroke in that color (a status icon beside green, red or amber text). Each one is rendered once
+    per size and style: the theme switch took 5-7 s parsing the same few SVGs again for every icon of a long chat."""
+    key = (name, pixels, toned, color, LIGHT)
+    if key not in ICON_PIXBUFS:
+        ICON_PIXBUFS[key] = render_icon(name, pixels, toned, color)
+    return ICON_PIXBUFS[key]
+
+
+def render_icon(name, pixels, toned, color):
     path = ASSETS / 'icons' / f'{name}.svg'
-    if not LIGHT:
+    if not color and not toned:
         return GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), pixels, pixels)
     loader = GdkPixbuf.PixbufLoader()
     loader.set_size(pixels, pixels)
     try:
-        loader.write(re.sub(r'#[0-9a-fA-F]{6}\b', lambda m: tone(m.group()), path.read_text()).encode())
+        recolor = (lambda m: tone(color)) if color else (lambda m: tone(m.group()))
+        loader.write(re.sub(r'#[0-9a-fA-F]{6}\b', recolor, path.read_text()).encode())
         loader.close()
     except OSError as error:
         raise GLib.Error(str(error))
     return loader.get_pixbuf()
 
 
-def icon_image(name, size=16, widget=None):
-    """One of the SVG icons in assets/icons, rendered sharp at the screen's scale."""
+def icon_image(name, size=16, widget=None, toned=True, color=None):
+    """One of the SVG icons in assets/icons, rendered sharp at the screen's scale. toned=False keeps the dark design's
+    colors in Light too, for the top bar, rail and sidebar, which stay purple."""
     scale = widget.get_scale_factor() if widget else 1
     try:
-        pixbuf = icon_pixbuf(name, size * scale)
+        pixbuf = icon_pixbuf(name, size * scale, toned, color)
     except GLib.Error:
         return label('⎇')
     image = Gtk.Image.new_from_surface(Gdk.cairo_surface_create_from_pixbuf(pixbuf, scale, None))
     ICON_IMAGES[:] = [entry for entry in ICON_IMAGES if entry[0]() is not None]
-    ICON_IMAGES.append((weakref.ref(image), name, size, scale))
+    ICON_IMAGES.append((weakref.ref(image), name, size, scale, toned, color))
     return image
 
 
 def retone_icons():
-    for ref, name, size, scale in ICON_IMAGES:
+    for ref, name, size, scale, toned, color in ICON_IMAGES:
         image = ref()
         if image is not None:
             try:
-                image.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(icon_pixbuf(name, size * scale), scale, None))
+                image.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(icon_pixbuf(name, size * scale, toned, color), scale, None))
             except GLib.Error:
                 pass
+
+
+# Text symbols that stood in for icons (↻ ✦ ⚙ ✓ …) are drawn icons now: a label or button whose text starts with one gets the
+# icon (assets/icons, Lucide-style strokes like shadcn/ui) in front of the rest of its text, in the color of the text's class.
+GLYPH_ICONS = {'▾': 'chevron-down', '▸': 'chevron-right', '↻': 'refresh', '⟳': 'refresh', '⇡': 'push', '⤒': 'push', '⤓': 'pull',
+               '↑': 'arrow-up', '↓': 'arrow-down', '←': 'arrow-left', '→': 'arrow-right', '↗': 'arrow-up-right', '✦': 'sparkle',
+               '⚙': 'settings', '✓': 'check', '✖': 'x-circle', '▲': 'warning', '⚠': 'warning', '⇄': 'pull-request', '☁': 'cloud',
+               '⑂': 'branch', '◧': 'changes', '◉': 'history', '⛨': 'shield', '↶': 'undo', '◫': 'compare', '⌕': 'search',
+               '◷': 'clock', '⌂': 'home', '▣': 'commit', '◎': 'target', '✎': 'pencil', '🗑': 'trash', '×': 'close'}
+GLYPH_TINTS = {'ok': '#a6d8a0', 'add': '#a6d8a0', 'del': '#ef8195', 'link-danger': '#ef8195', 'row-tool-danger': '#ef8195',
+               'banner-error': '#ef8195', 'warn': '#e7ca8b', 'banner-warn': '#e7ca8b', 'dim': '#71717a', 'menu-hint': '#71717a',
+               'muted': '#a1a1aa', 'accent': '#18181c'}
+
+
+GLYPH_SIZES = {'done-mark': 28, 'merge-icon': 16, 'request-icon': 14, 'glyph': 16, 'conflict-badge': 12, 'resolved-badge': 12}
+
+
+def glyph_split(text):
+    """(glyph, the rest of the text) when the text starts with one of the symbols above, else (None, text)."""
+    if text and text[0] in GLYPH_ICONS and (len(text) == 1 or text[1] == ' ' or text[1].isdigit()):
+        return text[0], text[1:].lstrip(' ')
+    return None, text
+
+
+def glyph_color(classes):
+    return next((GLYPH_TINTS[name] for name in classes if name in GLYPH_TINTS), '#d4d4d8')
+
+
+class GlyphLabel(Gtk.Box):
+    """A label whose first symbol is a drawn icon. It answers what a Gtk.Label does for text (set_text, get_text, ellipsize,
+    wrapping), so the callers that update a button's label keep working."""
+
+    def __init__(self, text='', classes=(), tint=None, xalign=0.5, size=None):
+        super().__init__(spacing=6)
+        self.glyph_classes = tuple(classes)
+        self.tint = tuple(tint if tint is not None else classes)
+        self.glyph_size = size or next((GLYPH_SIZES[n] for n in self.glyph_classes if n in GLYPH_SIZES), 12 if 'tiny' in self.glyph_classes else 14)
+        self.glyph_image = None
+        self.text_label = Gtk.Label(xalign=xalign)
+        for name in self.glyph_classes:
+            self.text_label.get_style_context().add_class(name)
+        self.set_halign(Gtk.Align.START if xalign == 0 else Gtk.Align.END if xalign == 1 else Gtk.Align.CENTER)
+        self.pack_start(self.text_label, False, False, 0)
+        self.set_text(text)
+
+    def set_text(self, text):
+        glyph, rest = glyph_split(text)
+        if self.glyph_image is not None:
+            self.glyph_image.destroy()
+            self.glyph_image = None
+        if glyph:
+            self.glyph_image = icon_image(GLYPH_ICONS[glyph], self.glyph_size, color=glyph_color(self.tint))
+            self.pack_start(self.glyph_image, False, False, 0)
+            self.reorder_child(self.glyph_image, 0)
+            self.glyph_image.show()
+        self.text_label.set_text(rest)
+        self.text_label.set_visible(bool(rest))
+        self.text_label.set_no_show_all(not rest)
+
+    def get_text(self):
+        return self.text_label.get_text()
+
+    def __getattr__(self, name):
+        if name == 'text_label':
+            raise AttributeError(name)
+        return getattr(self.text_label, name)
 
 def gitkraken_argv():
     """How to launch GitKraken here: a native install, a snap, or the Flathub Flatpak. None when it is not installed."""
@@ -3153,142 +6219,30 @@ def icon_surface(name, size, widget):
     return Gdk.cairo_surface_create_from_pixbuf(icon_pixbuf(name, size * scale), scale, None)
 
 
-class SessionsPanel(Gtk.Box):
-    """The Agents group's side panel, styled like the Explorer: search, the open agent tabs, and this folder's past Claude and
-    Codex conversations (click to resume one in a new tab)."""
-
-    def __init__(self, workspace):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        for style in ('explorer', 'sessions-panel'):
-            self.get_style_context().add_class(style)
-        self.workspace = workspace
-        self.window = workspace.window
-        self.history = None
-        self.loaded_at = 0
-        head = Gtk.Box(spacing=2)
-        head.get_style_context().add_class('explorer-head')
-        title = label('AGENTS', 'section')
-        head.pack_start(title, True, True, 0)
-        new = Gtk.MenuButton()
-        new.add(icon_image('session-add', 14, self.window))
-        new.set_tooltip_text('New session')
-        new.get_style_context().add_class('explorer-tool')
-        new.set_popover(self.new_menu(new))
-        head.pack_start(new, False, False, 0)
-        refresh = Gtk.Button()
-        refresh.add(icon_image('refresh', 14, self.window))
-        refresh.set_tooltip_text('Reload past sessions')
-        refresh.get_style_context().add_class('explorer-tool')
-        refresh.connect('clicked', lambda _: self.reload(force=True))
-        head.pack_start(refresh, False, False, 0)
-        self.pack_start(head, False, False, 0)
-        self.search = Gtk.Entry(placeholder_text='Search sessions')
-        self.search.get_style_context().add_class('session-search')
-        self.search.connect('changed', lambda _: self.render())
-        self.search.connect('key-press-event', lambda e, ev: Gdk.keyval_name(ev.keyval) == 'Escape' and (e.set_text('') or True))
-        self.pack_start(self.search, False, False, 0)
-        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.add(self.list)
-        self.pack_start(scroll, True, True, 0)
-        self.render()
-
-    def new_menu(self, anchor):
-        popover = Gtk.Popover(relative_to=anchor, position=Gtk.PositionType.BOTTOM)
-        popover.get_style_context().add_class('session-menu')
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-        box.pack_start(label('NEW SESSION', 'menu-header'), False, False, 0)
-        for kind in AGENTS:
-            if kind == 'shell':
-                continue
-            row = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
-            row.get_style_context().add_class('menu-row')
-            inner = Gtk.Box(spacing=10)
-            inner.pack_start(label('●', AGENTS[kind]['style']), False, False, 0)
-            inner.pack_start(label(AGENTS[kind]['label']), True, True, 0)
-            inner.pack_end(label(f'Ctrl+Shift+{AGENT_KEYS[kind]}' if kind in AGENT_KEYS else '', 'menu-hint'), False, False, 0)
-            row.add(inner)
-            row.connect('clicked', lambda _, k=kind: (popover.popdown(), self.workspace.new_session(k)))
-            box.pack_start(row, False, False, 0)
-        box.show_all()
-        popover.add(box)
-        return popover
-
-    def reload(self, force=False):
-        """Read past sessions in the background (at most every 20s unless forced)."""
-        if not force and time.time() - self.loaded_at < 20:
-            return
-        self.loaded_at = time.time()
-        project = self.workspace.project['path']
-
-        def done(items, error):
-            if error is None:
-                self.history = items
-                self.render()
-        in_background(lambda: agent_history(project), done)
-
-    def row(self, dot, title, hint, callback, tooltip=None, current=False, attention=False):
-        button = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
-        button.get_style_context().add_class('session-row')
-        if current:
-            button.get_style_context().add_class('current')
-        box = Gtk.Box(spacing=9)
-        mark = label('●')
-        for style in ([dot] if isinstance(dot, str) else dot):
-            mark.get_style_context().add_class(style)
-        if attention:
-            mark.get_style_context().add_class('attention')
-        box.pack_start(mark, False, False, 0)
-        name = label(title, 'session-title')
-        name.set_ellipsize(Pango.EllipsizeMode.END)
-        box.pack_start(name, True, True, 0)
-        box.pack_end(label(hint, 'menu-hint'), False, False, 0)
-        button.add(box)
-        button.set_tooltip_text(tooltip or title)
-        button.connect('clicked', lambda _: callback())
-        return button
-
-    def render(self):
-        """Rebuild the list from the open tabs and the loaded history, filtered by the search text."""
-        for child in self.list.get_children():
-            child.destroy()
-        query = self.search.get_text().strip().lower()
-        workspace = self.workspace
-        current = workspace.tabs.get_nth_page(workspace.tabs.get_current_page())
-        tabs = [p for p in workspace.pages() if workspace.page_group(p) == 'agents']
-        last = {h['id']: h['at'] for h in self.history or []}
-
-        def recency(page):  # Shown, started or finished a turn here, or its transcript last written; the latest comes first.
-            return max(page.term.active_at, last.get(page.term.session.get('id'), 0)) or page.term.spawned_at
-        tabs.sort(key=recency, reverse=True)
-        open_rows = [p for p in tabs if not query or query in p.tab_title.get_text().lower()]
-        self.list.pack_start(label(f'OPEN  ·  {len(open_rows)}', 'session-section'), False, False, 0)
-        for page in open_rows:
-            done = getattr(page.term, 'turn_done', False) and page is not current
-            hint = 'current' if page is current else 'turn ended' if done else AGENTS[page.term.kind]['label']
-            self.list.pack_start(self.row(page.tab_dot, page.tab_title.get_text(), hint, lambda p=page: workspace.select_page(p),
-                                          current=page is current, attention=done), False, False, 0)
-        if not open_rows:
-            self.list.pack_start(label('No matching tab' if query else 'No agents running', 'session-empty'), False, False, 0)
-        running = {p.term.session.get('id') for p in tabs if p.term.session.get('id')}
-        if self.history is None:
-            self.list.pack_start(label('HISTORY', 'session-section'), False, False, 0)
-            self.list.pack_start(label('Loading past sessions…', 'session-empty'), False, False, 0)
-        else:
-            past = [h for h in self.history if h['id'] not in running and (not query or query in h['title'].lower())]
-            self.list.pack_start(label(f'HISTORY  ·  {len(past)}', 'session-section'), False, False, 0)
-            for item in past[:200]:
-                self.list.pack_start(self.row(AGENTS[item['kind']]['style'], item['title'], ago(item['at']), lambda i=item: self.resume(i),
-                                              tooltip=f'{item["title"]}\n{AGENTS[item["kind"]]["label"]} · {datetime.fromtimestamp(item["at"]):%b %-d, %H:%M} · click to resume'),
-                                     False, False, 0)
-            if not past:
-                self.list.pack_start(label('No matching session' if query else 'No past sessions in this folder', 'session-empty'), False, False, 0)
-        self.list.show_all()
-
-    def resume(self, item):
-        self.workspace.new_session(item['kind'], record={'kind': item['kind'], 'name': None, 'id': item['id']})
-        self.loaded_at = 0  # Its transcript changes once it runs; reload next time.
+def panel_row(dot, title, hint, callback, tooltip=None, current=False, attention=False):
+    """A side-panel row: a colored dot, an ellipsized title and a right-aligned hint."""
+    button = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+    button.get_style_context().add_class('session-row')
+    if current:
+        button.get_style_context().add_class('current')
+    box = Gtk.Box(spacing=9)
+    mark = label('●')
+    for style in ([dot] if isinstance(dot, str) else dot):
+        mark.get_style_context().add_class(style)
+    if attention:
+        mark.get_style_context().add_class('attention')
+    box.pack_start(mark, False, False, 0)
+    name = label(title, 'session-title')
+    name.set_ellipsize(Pango.EllipsizeMode.END)
+    box.pack_start(name, True, True, 0)
+    hint_label = label(hint, 'menu-hint')
+    box.pack_end(hint_label, False, False, 0)
+    button.add(box)
+    button.mark, button.name_label, button.hint_label = mark, name, hint_label
+    button.dot_styles = [dot] if isinstance(dot, str) else list(dot)
+    button.set_tooltip_text(tooltip or title)
+    button.connect('clicked', lambda _: callback())
+    return button
 
 
 def notes_dir(project):
@@ -3512,7 +6466,7 @@ class Note(Gtk.Box):
 
 class NotesPanel(Gtk.Box):
     """The Notes group's side panel, like the sessions list: search, the open notes, then this project's other notes."""
-    row = SessionsPanel.row
+    row = staticmethod(panel_row)
 
     def __init__(self, workspace):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
@@ -3618,7 +6572,8 @@ class Explorer(Gtk.Box):
         column.pack_start(text, True)
         column.add_attribute(text, 'text', self.NAME)
         column.add_attribute(text, 'foreground', self.COLOR)
-        badge = Gtk.CellRendererText(xalign=1, xpad=10, font='Monospace 9')
+        badge = Gtk.CellRendererText(xalign=1, xpad=10,
+                                     font=f'{MONO_FONT.get_family()} {font_points(UI_FONT) * SMALLEST_TEXT:g}')
         column.pack_end(badge, False)
         column.add_attribute(badge, 'text', self.BADGE)
         column.add_attribute(badge, 'foreground', self.COLOR)
@@ -3633,6 +6588,16 @@ class Explorer(Gtk.Box):
         self.pack_start(scroll, True, True, 0)
         self.icons = {name: icon_surface(name, 16, self.window) for name in ('folder', 'folder-open', 'file')}
         self.refresh()
+
+    def restyle(self, shift):
+        """The Light / Dark switch: icons and git-status colors change in place. No git, no disk (refresh() runs both)."""
+        self.icons = {name: icon_surface(name, 16, self.window) for name in self.icons}
+
+        def recolor(model, path, it):
+            if model[it][self.COLOR]:
+                model[it][self.COLOR] = shift.get(model[it][self.COLOR].lower(), model[it][self.COLOR])
+        self.store.foreach(recolor)
+        self.view.queue_draw()
 
     def draw_icon(self, column, cell, model, it, data):
         if model[it][self.IS_DIR]:
@@ -3844,6 +6809,1298 @@ class Explorer(Gtk.Box):
         self.monitors = {}
 
 
+class ImageViewer(Gtk.Box):
+    """A read-only image page in the Explorer's file tab group."""
+
+    def __init__(self, workspace, path):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.get_style_context().add_class('editor')
+        self.workspace = workspace
+        self.path = path
+        self.term = None
+        self.error = None
+        self.title = Gtk.Label(label=os.path.basename(path), xalign=0)
+        try:
+            self.pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+        except GLib.Error as error:
+            self.pixbuf = None
+            self.error = error.message
+            return
+        area = Gtk.DrawingArea()
+        area.set_size_request(1, 1)
+        area.set_hexpand(True)
+        area.set_vexpand(True)
+        area.connect('draw', self.draw_image)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(area)
+        self.pack_start(scroll, True, True, 0)
+        status = Gtk.Box(spacing=8)
+        status.get_style_context().add_class('editor-status')
+        name = label(display_path(path), 'mono')
+        name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        status.pack_start(name, True, True, 6)
+        status.pack_end(label(f'{self.pixbuf.get_width()} × {self.pixbuf.get_height()}', 'menu-hint'), False, False, 8)
+        self.pack_end(status, False, False, 0)
+
+    def draw_image(self, area, cr):
+        width, height = area.get_allocated_width(), area.get_allocated_height()
+        image_width, image_height = self.pixbuf.get_width(), self.pixbuf.get_height()
+        scale = min(width / image_width, height / image_height)
+        x, y = (width - image_width * scale) / 2, (height - image_height * scale) / 2
+        cr.save()
+        cr.translate(x, y)
+        cr.scale(scale, scale)
+        Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+        cr.paint()
+        cr.restore()
+        return False
+
+
+def is_pdf(path):
+    if Path(path).suffix.lower() == '.pdf':
+        return True
+    try:
+        with open(path, 'rb') as handle:
+            return handle.read(5) == b'%PDF-'
+    except OSError:
+        return False
+
+
+class PdfViewer(Gtk.Box):
+    """A read-only PDF page in the Explorer's file tab group: the pages one under another, fitted to the width.
+    Pages are rendered with Poppler when they scroll into view and kept in a small cache."""
+
+    GAP = 16
+    ZOOMS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0)  # Relative to fitting the widest page to the width.
+    CACHED = 6
+
+    def __init__(self, workspace, path):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.get_style_context().add_class('editor')
+        self.workspace = workspace
+        self.path = path
+        self.term = None
+        self.error = None
+        self.title = Gtk.Label(label=os.path.basename(path), xalign=0)
+        if Poppler is None:
+            self.error = 'PDF support needs poppler-glib (sudo dnf install poppler-glib)'
+            return
+        try:
+            self.document = Poppler.Document.new_from_file(GLib.filename_to_uri(os.path.abspath(path), None), None)
+        except GLib.Error as error:
+            self.error = error.message
+            return
+        self.sizes = [self.document.get_page(i).get_size() for i in range(self.document.get_n_pages())]
+        if not self.sizes:
+            self.error = 'the document has no pages'
+            return
+        self.zoom, self.scale, self.tops, self.cache = 1.0, 0.0, [], {}
+        self.area = Gtk.DrawingArea()
+        self.area.connect('draw', self.draw_pages)
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.add(self.area)
+        self.scroll.connect('size-allocate', lambda *_: self.layout())
+        self.scroll.connect('scroll-event', self.on_scroll)
+        self.scroll.get_vadjustment().connect('value-changed', lambda *_: self.update_page())
+        self.pack_start(self.scroll, True, True, 0)
+        status = Gtk.Box(spacing=8)
+        status.get_style_context().add_class('editor-status')
+        name = label(display_path(path), 'mono')
+        name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        status.pack_start(name, True, True, 6)
+        self.zoom_button = button('Fit width', lambda _: self.set_zoom(1.0))
+        self.zoom_button.set_tooltip_text('Fit the page width (Ctrl+scroll zooms)')
+        status.pack_end(button('+', lambda _: self.step_zoom(1)), False, False, 0)
+        status.pack_end(self.zoom_button, False, False, 0)
+        status.pack_end(button('−', lambda _: self.step_zoom(-1)), False, False, 0)
+        self.page_label = label('', 'menu-hint')
+        status.pack_end(self.page_label, False, False, 8)
+        self.pack_end(status, False, False, 0)
+        self.connect('destroy', lambda _: setattr(self, 'tops', []))
+        self.update_page()
+
+    def layout(self, keep=None):
+        """Lay the pages out for the current width and zoom; `keep` is a (page, offset) to scroll back to."""
+        widest = max(width for width, _ in self.sizes)
+        fit = max(0.05, (self.scroll.get_allocated_width() - 2 * self.GAP - 12) / widest)  # 12: the scrollbar.
+        scale = fit * self.zoom
+        if abs(scale - self.scale) < 0.001:
+            return
+        keep = keep or self.position()
+        self.scale, self.cache, self.tops = scale, {}, []
+        y = self.GAP
+        for _, height in self.sizes:
+            self.tops.append(y)
+            y += height * scale + self.GAP
+        width = int(widest * scale + 2 * self.GAP) if self.zoom > 1 else -1
+        GLib.idle_add(self.resize, width, int(y))
+        GLib.idle_add(self.restore, keep)  # After the new size reached the adjustment.
+
+    def resize(self, width, height):
+        if self.tops:
+            self.area.set_size_request(width, height)
+        return False
+
+    def position(self):
+        if not self.tops:
+            return 0, 0.0
+        page = self.current_page()
+        return page, (self.scroll.get_vadjustment().get_value() - self.tops[page]) / self.scale
+
+    def restore(self, keep):
+        if not self.tops:  # Empty once the tab is closed; an idle call may still come after that.
+            return False
+        page, offset = keep
+        self.scroll.get_vadjustment().set_value(self.tops[page] + offset * self.scale)
+        self.area.queue_draw()
+        self.update_page()
+        return False
+
+    def current_page(self):
+        adjustment = self.scroll.get_vadjustment()
+        if adjustment is None or not self.tops:
+            return 0
+        mark = adjustment.get_value() + adjustment.get_page_size() / 3
+        return max([i for i, top in enumerate(self.tops) if top <= mark] or [0])
+
+    def update_page(self):
+        count = len(self.sizes)
+        self.page_label.set_text(f'Page {self.current_page() + 1} of {count}' if count > 1 else '1 page')
+
+    def set_zoom(self, zoom):
+        keep = self.position()
+        self.zoom = zoom
+        self.zoom_button.set_label('Fit width' if zoom == 1.0 else f'{round(zoom * 100)}%')
+        self.layout(keep)
+
+    def step_zoom(self, direction):
+        steps = [z for z in self.ZOOMS if (z > self.zoom if direction > 0 else z < self.zoom)]
+        if steps:
+            self.set_zoom(steps[0] if direction > 0 else steps[-1])
+
+    def on_scroll(self, _widget, event):
+        if not event.state & Gdk.ModifierType.CONTROL_MASK:
+            return False
+        if event.direction == Gdk.ScrollDirection.SMOOTH:
+            delta = event.get_scroll_deltas()[2]
+        else:
+            delta = -1 if event.direction == Gdk.ScrollDirection.UP else 1 if event.direction == Gdk.ScrollDirection.DOWN else 0
+        if delta:
+            self.step_zoom(-1 if delta < 0 else 1)
+        return True
+
+    def page_surface(self, index):
+        surface = self.cache.get(index)
+        if surface is None:
+            factor = self.area.get_scale_factor()
+            width, height = self.sizes[index]
+            surface = cairo.ImageSurface(cairo.FORMAT_RGB24, max(1, math.ceil(width * self.scale * factor)),
+                                         max(1, math.ceil(height * self.scale * factor)))
+            surface.set_device_scale(factor, factor)
+            cr = cairo.Context(surface)
+            cr.set_source_rgb(1, 1, 1)  # The paper; a page is document content, so it isn't toned.
+            cr.paint()
+            cr.scale(self.scale, self.scale)
+            self.document.get_page(index).render(cr)
+            for old in sorted(self.cache, key=lambda i: -abs(i - index))[:max(0, len(self.cache) + 1 - self.CACHED)]:
+                del self.cache[old]
+            self.cache[index] = surface
+        return surface
+
+    def draw_pages(self, area, cr):
+        if not self.tops:
+            return False
+        cr.set_source_rgb(*hex_rgb('#09090b'))
+        cr.paint()
+        _, top, _, bottom = cr.clip_extents()
+        for index, y in enumerate(self.tops):
+            width, height = self.sizes[index][0] * self.scale, self.sizes[index][1] * self.scale
+            if y + height < top or y > bottom:
+                continue
+            x = max(self.GAP, (area.get_allocated_width() - width) / 2)
+            cr.set_source_rgb(*hex_rgb('#27272a'))
+            cr.rectangle(x - 1, y - 1, width + 2, height + 2)
+            cr.fill()
+            cr.set_source_surface(self.page_surface(index), x, y)
+            cr.paint()
+        return False
+
+
+# ── API client: HTTP requests and environments in tabs, Postman style. Kept beside STORE, never in the project, so a
+# token in a header can't be committed. Postman collections and environments import from their JSON exports.
+
+API_METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS')
+API_AUTHS = (('none', 'None'), ('bearer', 'Bearer token'), ('basic', 'Basic'), ('apikey', 'API key'))
+API_BODIES = (('none', 'None'), ('json', 'JSON'), ('text', 'Text'), ('urlencoded', 'URL-encoded'), ('form', 'Form data'))
+API_TIMEOUT = 30
+API_MAX_BODY = 20 << 20  # Bytes read from a response; more is cut off and said so.
+API_VARIABLE = re.compile(r'\{\{\s*([^{}]+?)\s*\}\}')
+API_DYNAMIC = {'$guid': lambda: str(uuid.uuid4()), '$randomUUID': lambda: str(uuid.uuid4()),
+               '$timestamp': lambda: str(int(time.time())), '$randomInt': lambda: str(secrets.randbelow(1001)),
+               '$isoTimestamp': lambda: time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())}  # Postman's built-ins.
+
+
+def byte_text(count):
+    """A response size: 512 B, 3.4 KB, 1.2 MB."""
+    if count < 1024:
+        return f'{count} B'
+    return f'{count / 1024:.1f} KB' if count < 1 << 20 else f'{count / (1 << 20):.1f} MB'
+
+
+def wrapped(text, style, chars=34):
+    """A hint that wraps instead of widening its panel."""
+    hint = label(text, style)
+    hint.set_line_wrap(True)
+    hint.set_max_width_chars(chars)
+    return hint
+
+
+def method_style(method):
+    """The color class of an HTTP method: its dot in the panel and tab, and its label in the request bar."""
+    return 'method-' + (method.lower() if method in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE') else 'other')
+
+
+def api_dir(project):
+    """Where a project's requests and environments live: beside the workspace file, one folder per project path."""
+    return STORE.parent / 'api' / re.sub(r'[^A-Za-z0-9]', '-', project['path'])
+
+
+def write_private_json(path, data):
+    """Write JSON through a temporary file swapped in, readable only by the user (requests and environments hold tokens)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + '.tmp')
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(temp, path)
+
+
+def kv_list(rows):
+    """Key/value rows as [key, value, enabled], from Nocturne's lists or Postman's {key, value, disabled} objects."""
+    out = []
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict):
+            if row.get('type') == 'file':
+                continue  # A file upload field: not supported, so not sent half-filled.
+            row = [row.get('key'), row.get('value'), not row.get('disabled') and row.get('enabled', True) is not False]
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            out.append(['' if row[0] is None else str(row[0]), '' if row[1] is None else str(row[1]),
+                        bool(row[2]) if len(row) > 2 else True])
+    return out
+
+
+def clean_api_request(data):
+    """A request as Nocturne keeps it, whatever the file held."""
+    data = data if isinstance(data, dict) else {}
+    auth = data.get('auth') if isinstance(data.get('auth'), dict) else {}
+    body = data.get('body') if isinstance(data.get('body'), dict) else {}
+    method = str(data.get('method') or 'GET').upper()
+    return {'name': str(data.get('name') or 'New request'), 'folder': str(data.get('folder') or ''),
+            'method': method if re.fullmatch(r'[A-Z]{1,16}', method) else 'GET', 'url': str(data.get('url') or ''),
+            'params': kv_list(data.get('params')), 'headers': kv_list(data.get('headers')),
+            'auth': {'type': auth.get('type') if auth.get('type') in dict(API_AUTHS) else 'none',
+                     **{key: str(auth.get(key) or '') for key in ('token', 'username', 'password', 'key', 'value')},
+                     'in': 'query' if auth.get('in') == 'query' else 'header'},
+            'body': {'type': body.get('type') if body.get('type') in dict(API_BODIES) else 'none',
+                     'text': str(body.get('text') or ''), 'form': kv_list(body.get('form'))}}
+
+
+def fill_variables(text, variables, missing):
+    """{{name}} → its value from the environment (or a Postman built-in such as {{$guid}}); unknown names go to missing."""
+    def swap(match):
+        name = match.group(1)
+        if name in variables:
+            return variables[name]
+        if name in API_DYNAMIC:
+            return API_DYNAMIC[name]()
+        missing.add(name)
+        return match.group(0)
+    text = text or ''
+    for _ in range(3):  # A value may name another variable.
+        filled = API_VARIABLE.sub(swap, text)
+        if filled == text:
+            break
+        text = filled
+    return text
+
+
+def build_api_request(request, variables):
+    """What will be sent: method, full URL with its parameters, headers (auth included) and body, variables filled in.
+    'missing' lists the variables no environment defines."""
+    missing = set()
+
+    def fill(text):
+        return fill_variables(text, variables, missing)
+    url = fill(request['url']).strip()
+    if url and not re.match(r'^[A-Za-z][A-Za-z0-9+.-]*://', url):
+        url = 'http://' + url  # As Postman does when the scheme is left out.
+    query = [(fill(k), fill(v)) for k, v, on in request['params'] if on and k.strip()]
+    headers = [(fill(k).strip(), fill(v)) for k, v, on in request['headers'] if on and k.strip()]
+    auth = request['auth']
+    if auth['type'] == 'bearer' and auth['token'].strip():
+        headers.append(('Authorization', 'Bearer ' + fill(auth['token']).strip()))
+    elif auth['type'] == 'basic' and (auth['username'] or auth['password']):
+        import base64
+        pair = f'{fill(auth["username"])}:{fill(auth["password"])}'.encode()
+        headers.append(('Authorization', 'Basic ' + base64.b64encode(pair).decode()))
+    elif auth['type'] == 'apikey' and auth['key'].strip():
+        (query if auth['in'] == 'query' else headers).append((fill(auth['key']).strip(), fill(auth['value'])))
+    if query:
+        url += ('&' if '?' in url else '?') + urllib.parse.urlencode(query)
+    body, kind, content_type = None, request['body']['type'], None
+    if kind in ('json', 'text'):
+        body = fill(request['body']['text']).encode()
+        content_type = 'application/json' if kind == 'json' else 'text/plain; charset=utf-8'
+    elif kind == 'urlencoded':
+        body = urllib.parse.urlencode([(fill(k), fill(v)) for k, v, on in request['body']['form'] if on and k]).encode()
+        content_type = 'application/x-www-form-urlencoded'
+    elif kind == 'form':
+        boundary = '----nocturne' + secrets.token_hex(12)
+        parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{fill(k).replace(chr(34), "%22")}"\r\n\r\n{fill(v)}\r\n'
+                 for k, v, on in request['body']['form'] if on and k]
+        body = (''.join(parts) + f'--{boundary}--\r\n').encode()
+        content_type = f'multipart/form-data; boundary={boundary}'
+    if content_type and not any(k.lower() == 'content-type' for k, _ in headers):
+        headers.append(('Content-Type', content_type))
+    return {'method': request['method'], 'url': url, 'headers': headers, 'body': body, 'missing': sorted(missing)}
+
+
+def send_api_request(prepared, timeout=API_TIMEOUT):
+    """Send it (on a background thread) and return status, reason, headers, body bytes and the time it took in ms,
+    or {'error': text}. HTTP errors (4xx, 5xx) are responses like any other."""
+    if urllib.parse.urlsplit(prepared['url']).scheme.lower() not in ('http', 'https'):
+        return {'error': 'Only http:// and https:// URLs can be sent.'}
+    request = urllib.request.Request(prepared['url'], data=prepared['body'], method=prepared['method'])
+    for key, value in prepared['headers']:
+        request.add_header(key, value)
+    if not any(k.lower() == 'user-agent' for k, _ in prepared['headers']):
+        request.add_header('User-Agent', 'Nocturne')
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status, reason, headers, body = response.status, response.reason, response.getheaders(), response.read(API_MAX_BODY + 1)
+    except urllib.error.HTTPError as error:
+        status, reason, headers = error.code, error.reason, list(error.headers.items()) if error.headers else []
+        try:
+            body = error.read(API_MAX_BODY + 1)
+        except OSError:
+            body = b''
+    except urllib.error.URLError as error:
+        return {'error': str(error.reason)}
+    except (OSError, ValueError, __import__('http.client').client.HTTPException) as error:
+        return {'error': str(error) or type(error).__name__}
+    return {'status': status, 'reason': str(reason or ''), 'headers': headers, 'body': body[:API_MAX_BODY],
+            'truncated': len(body) > API_MAX_BODY, 'elapsed': int((time.monotonic() - started) * 1000)}
+
+
+def format_api_body(body, headers):
+    """A response body to read: JSON indented, text as text, binary as a one-line note. Returns (text, language id)."""
+    content_type = next((v for k, v in headers if k.lower() == 'content-type'), '').lower()
+    charset = re.search(r'charset=([\w.-]+)', content_type)
+    charset = charset.group(1) if charset else 'utf-8'
+    if not body:
+        return '', None
+    try:
+        text = body.decode(charset, errors='replace')
+    except LookupError:
+        text = body.decode('utf-8', errors='replace')
+    if 'json' in content_type or text.lstrip()[:1] in ('{', '['):
+        try:
+            return json.dumps(json.loads(text), indent=2, ensure_ascii=False), 'json'
+        except ValueError:
+            pass
+    if '\x00' in text[:4096] or text[:4096].count('�') > 32:
+        return f'{byte_text(len(body))} of binary data ({content_type or "no content type"}).', None
+    language = next((lang for key, lang in (('html', 'html'), ('xml', 'xml'), ('javascript', 'js'), ('css', 'css'))
+                     if key in content_type), None)
+    return text, language
+
+
+def postman_auth(auth, inherited):
+    """A Postman auth block (v2.1 lists or v2.0 objects) as Nocturne's auth; 'inherit' and a missing one take the parent's."""
+    if not isinstance(auth, dict) or auth.get('type') in (None, 'inherit'):
+        return dict(inherited) if inherited else {'type': 'none'}
+    kind = auth.get('type')
+    fields = auth.get(kind)
+    values = {f.get('key'): f.get('value') for f in fields if isinstance(f, dict)} if isinstance(fields, list) else \
+        (fields if isinstance(fields, dict) else {})
+    if kind == 'bearer':
+        return {'type': 'bearer', 'token': str(values.get('token') or '')}
+    if kind == 'basic':
+        return {'type': 'basic', 'username': str(values.get('username') or ''), 'password': str(values.get('password') or '')}
+    if kind == 'apikey':
+        return {'type': 'apikey', 'key': str(values.get('key') or ''), 'value': str(values.get('value') or ''),
+                'in': 'query' if values.get('in') == 'query' else 'header'}
+    return {'type': 'none'}
+
+
+def postman_request(item, folder, inherited):
+    """One Postman collection item as a Nocturne request."""
+    request = item.get('request')
+    request = {'url': request} if isinstance(request, str) else request if isinstance(request, dict) else {}
+    url = request.get('url')
+    params = []
+    if isinstance(url, dict):
+        raw = str(url.get('raw') or '')
+        if not raw:
+            host = url.get('host')
+            path = url.get('path')
+            raw = (f'{url.get("protocol")}://' if url.get('protocol') else '') + \
+                ('.'.join(host) if isinstance(host, list) else str(host or '')) + \
+                ('/' + '/'.join(str(p) for p in path) if isinstance(path, list) and path else '')
+        if isinstance(url.get('query'), list):
+            params = kv_list(url['query'])
+            raw = raw.split('?', 1)[0]
+    else:
+        raw = str(url or '')
+    if not params and '?' in raw:
+        raw, query = raw.split('?', 1)
+        params = [[k, v, True] for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True)]
+    headers = request.get('header')
+    if isinstance(headers, str):
+        headers = [[k.strip(), v.strip(), True] for k, _, v in (line.partition(':') for line in headers.splitlines()) if k.strip()]
+    body = request.get('body') if isinstance(request.get('body'), dict) else {}
+    mode = body.get('mode')
+    headers = kv_list(headers)
+    if mode == 'raw':
+        language = ((body.get('options') or {}).get('raw') or {}).get('language')
+        text = str(body.get('raw') or '')
+        json_type = language == 'json' or any(k.lower() == 'content-type' and 'json' in v.lower() for k, v, _ in headers)
+        body = {'type': 'json' if json_type else 'text', 'text': text}
+    elif mode in ('urlencoded', 'formdata'):
+        body = {'type': 'urlencoded' if mode == 'urlencoded' else 'form', 'form': kv_list(body.get(mode))}
+    elif mode == 'graphql' and isinstance(body.get('graphql'), dict):
+        graphql = body['graphql']
+        try:
+            variables = json.loads(graphql.get('variables') or '{}')
+        except ValueError:
+            variables = {}
+        body = {'type': 'json', 'text': json.dumps({'query': graphql.get('query') or '', 'variables': variables}, indent=2)}
+    else:
+        body = {'type': 'none'}
+    return clean_api_request({'name': item.get('name'), 'folder': folder, 'method': request.get('method') or 'GET',
+                              'url': raw, 'params': params, 'headers': headers,
+                              'auth': postman_auth(request.get('auth'), inherited), 'body': body})
+
+
+def postman_import(data):
+    """A Postman export as (requests, environments): a collection (v2.0 or v2.1, folders kept as 'Collection / Folder',
+    its variables as an environment) or an environment file."""
+    if isinstance(data, dict) and isinstance(data.get('values'), list) and 'item' not in data:
+        return [], {str(data.get('name') or 'Imported environment'): kv_list(data['values'])}
+    if not isinstance(data, dict) or not isinstance(data.get('item'), list):
+        raise ValueError('it is not a Postman collection or environment export')
+    name = str((data.get('info') or {}).get('name') or 'Imported collection')
+    requests = []
+
+    def walk(items, folder, inherited):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get('item'), list):
+                walk(item['item'], f'{folder} / {item.get("name") or "Folder"}', postman_auth(item.get('auth'), inherited))
+            elif 'request' in item:
+                requests.append(postman_request(item, folder, inherited))
+    walk(data['item'], name, postman_auth(data.get('auth'), None))
+    variables = kv_list(data.get('variable'))
+    return requests, ({f'{name} variables': variables} if variables else {})
+
+
+API_CACHE = {}  # path → (mtime_ns, request), so the requests list only reads the files that changed.
+
+
+def list_api_requests(folder):
+    """Every saved request of a project, latest edited first: dicts with path, request and at (mtime)."""
+    try:
+        entries = [e for e in os.scandir(Path(folder) / 'requests') if e.name.endswith('.json') and e.is_file()]
+    except OSError:
+        return []
+    found = []
+    for entry in entries:
+        try:
+            stat = entry.stat()
+            cached = API_CACHE.get(entry.path)
+            if not cached or cached[0] != stat.st_mtime_ns:
+                cached = API_CACHE[entry.path] = (stat.st_mtime_ns, clean_api_request(json.loads(Path(entry.path).read_text(encoding='utf-8'))))
+        except (OSError, ValueError):
+            continue
+        found.append({'path': entry.path, 'request': cached[1], 'at': stat.st_mtime})
+    return sorted(found, key=lambda r: r['at'], reverse=True)
+
+
+def new_api_path(project):
+    folder = api_dir(project) / 'requests'
+    return str(folder / f'{datetime.now().strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(3)}.json')
+
+
+def read_api_environments(project):
+    """{'active': name or None, 'environments': {name: [[key, value, enabled], ...]}}; a damaged file reads as empty."""
+    try:
+        data = json.loads((api_dir(project) / 'environments.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        data = {}
+    envs = data.get('environments') if isinstance(data, dict) and isinstance(data.get('environments'), dict) else {}
+    envs = {str(name): kv_list(rows) for name, rows in envs.items()}
+    active = data.get('active') if isinstance(data, dict) and data.get('active') in envs else None
+    return {'active': active, 'environments': envs}
+
+
+def write_api_environments(project, data):
+    write_private_json(api_dir(project) / 'environments.json', data)
+
+
+def api_environment_variables(project):
+    """The active environment's enabled variables, as a dict."""
+    data = read_api_environments(project)
+    return {k: v for k, v, on in data['environments'].get(data['active'], []) if on and k}
+
+
+def unique_name(name, taken):
+    candidate, n = name, 2
+    while candidate in taken:
+        candidate, n = f'{name} ({n})', n + 1
+    return candidate
+
+
+def choice_chips(options, current, changed):
+    """A row of chips where exactly one is on (a body type, an auth type)."""
+    box = Gtk.Box(spacing=6)
+    box.get_style_context().add_class('api-chips')
+    box.buttons, box.syncing, box.value = {}, False, current
+
+    def set_value(value):
+        box.syncing = True
+        for key, chip in box.buttons.items():
+            chip.set_active(key == value)
+        box.syncing, box.value = False, value
+
+    def toggled(value):
+        if box.syncing:
+            return
+        set_value(value)
+        changed(value)
+    for value, text in options:
+        chip = Gtk.ToggleButton(label=text)
+        chip.get_style_context().add_class('chip')
+        chip.connect('toggled', lambda _, v=value: toggled(v))
+        box.buttons[value] = chip
+        box.pack_start(chip, False, False, 0)
+    box.set_value = set_value
+    set_value(current)
+    return box
+
+
+class KeyValues(Gtk.Box):
+    """Rows of ☑ key  value ×, with an empty row at the end for the next one (params, headers, form fields, variables)."""
+
+    def __init__(self, changed, key_hint='Key', value_hint='Value'):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.get_style_context().add_class('kv-list')
+        self.changed, self.hints, self.loading, self.rows = changed, (key_hint, value_hint), False, []
+        self.add_row()
+
+    def add_row(self, key='', value='', on=True):
+        row = Gtk.Box(spacing=6)
+        row.get_style_context().add_class('kv-row')
+        row.check = Gtk.CheckButton(active=on)
+        row.check.set_tooltip_text('Send this one')
+        row.key = Gtk.Entry(placeholder_text=self.hints[0], text=key, width_chars=12)
+        row.value = Gtk.Entry(placeholder_text=self.hints[1], text=value, width_chars=8)
+        row.remove = button('×', lambda _: self.remove_row(row), 'kv-remove')
+        row.remove.set_tooltip_text('Remove')
+        row.pack_start(row.check, False, False, 0)
+        row.pack_start(row.key, False, False, 0)
+        row.pack_start(row.value, True, True, 0)
+        row.pack_start(row.remove, False, False, 0)
+        row.check.connect('toggled', lambda *_: self.edited(row))
+        row.key.connect('changed', lambda *_: self.edited(row))
+        row.value.connect('changed', lambda *_: self.edited(row))
+        self.rows.append(row)
+        self.pack_start(row, False, False, 0)
+        row.show_all()
+        return row
+
+    def edited(self, row):
+        if self.loading:
+            return
+        if row is self.rows[-1] and (row.key.get_text() or row.value.get_text()):
+            self.add_row()  # Typing in the last row opens the next.
+        self.changed()
+
+    def remove_row(self, row):
+        if row is self.rows[-1]:
+            row.key.set_text('')
+            row.value.set_text('')
+            return
+        self.rows.remove(row)
+        row.destroy()
+        self.changed()
+
+    def get(self):
+        return [[r.key.get_text(), r.value.get_text(), r.check.get_active()] for r in self.rows if r.key.get_text() or r.value.get_text()]
+
+    def set(self, rows):
+        self.loading = True
+        for row in self.rows:
+            row.destroy()
+        self.rows = []
+        for key, value, on in rows:
+            self.add_row(key, value, on)
+        self.add_row()
+        self.loading = False
+
+
+def api_scroll(child, vertical=True):
+    """A scrolled area whose content doesn't set the page's minimum width (a narrow window clips it instead of growing)."""
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.AUTOMATIC if vertical else Gtk.PolicyType.NEVER)
+    scroll.add(child)
+    return scroll
+
+
+def source_view(language=None, editable=True):
+    buffer = GtkSource.Buffer()
+    buffer.set_style_scheme(editor_scheme())
+    buffer.set_highlight_matching_brackets(False)
+    if language:
+        buffer.set_language(GtkSource.LanguageManager.get_default().get_language(language))
+    view = GtkSource.View.new_with_buffer(buffer)
+    view.set_editable(editable)
+    view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    for prop, value in (('left-margin', 20), ('right-margin', 14), ('top-margin', 10), ('bottom-margin', 10)):
+        view.set_property(prop, value)
+    return view, buffer
+
+
+class ApiRequest(Gtk.Box):
+    """One HTTP request in a tab, Postman style: method, URL, params, headers, auth and body above, the response below.
+    It saves itself as you edit; Enter in the URL or Ctrl+Enter sends."""
+
+    def __init__(self, workspace, path):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.get_style_context().add_class('api-page')
+        self.workspace, self.window, self.path, self.term = workspace, workspace.window, path, None
+        self.save_timer = self.flash_timer = None
+        self.dirty = self.loading = False
+        self.active_at = time.time()
+        self.sending = None  # The request in flight; a newer send or Cancel makes its answer stale.
+        self.error = None
+        try:
+            data = json.loads(Path(path).read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError) as error:
+            data, self.error = {}, getattr(error, 'strerror', None) or str(error)
+        self.data = clean_api_request(data)
+        self.title = label('')
+        self.name_entry = Gtk.Entry(placeholder_text='Request name')
+        self.name_entry.get_style_context().add_class('api-name')
+        self.name_entry.connect('changed', lambda _: self.changed())
+        self.name_entry.connect('activate', lambda _: self.url_entry.grab_focus())
+        self.pack_start(self.name_entry, False, False, 0)
+        self.folder_label = label('', 'api-folder')
+        self.folder_label.set_no_show_all(True)
+        self.pack_start(self.folder_label, False, False, 0)
+        bar = Gtk.Box()
+        bar.get_style_context().add_class('api-bar')
+        self.method_button = Gtk.Button()
+        self.method_button.get_style_context().add_class('api-method-button')
+        self.method_label = label('GET')
+        self.method_button.add(self.method_label)
+        self.method_button.set_tooltip_text('Method')
+        self.method_button.connect('clicked', lambda _: self.pick_method())
+        bar.pack_start(self.method_button, False, False, 0)
+        self.url_entry = Gtk.Entry(placeholder_text='https://api.example.com/users   or   {{baseUrl}}/users')
+        self.url_entry.get_style_context().add_class('api-url')
+        self.url_entry.connect('changed', lambda _: self.changed())
+        self.url_entry.connect('activate', lambda _: self.send())
+        bar.pack_start(self.url_entry, True, True, 0)
+        self.send_button = button('Send', lambda _: self.send(), 'accent')
+        self.send_button.get_style_context().add_class('api-send')
+        self.send_button.set_tooltip_text('Send  ·  Enter in the URL or Ctrl+Enter')
+        bar.pack_start(self.send_button, False, False, 0)
+        self.pack_start(bar, False, False, 0)
+        # The request: Params, Headers, Auth and Body tabs.
+        self.request_stack = Gtk.Stack()
+        switcher = Gtk.StackSwitcher(stack=self.request_stack)
+        for style in ('api-tabs', 'api-request-tabs'):
+            switcher.get_style_context().add_class(style)
+        for tab_button in switcher.get_children():
+            tab_button.set_hexpand(False)
+        switcher.set_homogeneous(False)
+        self.params = KeyValues(self.changed, 'Parameter', 'Value')
+        self.headers = KeyValues(self.changed, 'Header', 'Value')
+        self.request_stack.add_titled(api_scroll(self.padded(self.params)), 'params', 'Params')
+        self.request_stack.add_titled(api_scroll(self.padded(self.headers)), 'headers', 'Headers')
+        self.request_stack.add_titled(api_scroll(self.padded(self.auth_panel())), 'auth', 'Auth')
+        self.request_stack.add_titled(self.body_panel(), 'body', 'Body')
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        top.pack_start(api_scroll(switcher, vertical=False), False, False, 0)
+        top.pack_start(self.request_stack, True, True, 0)
+        # The response: status, time and size, then its body or headers.
+        bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        bottom.get_style_context().add_class('api-response')
+        head = Gtk.Box(spacing=10)
+        head.get_style_context().add_class('api-response-head')
+        head.pack_start(label('RESPONSE', 'section'), False, False, 0)
+        self.status_label = label('', 'api-status')
+        self.status_label.set_no_show_all(True)
+        head.pack_start(self.status_label, False, False, 0)
+        self.meta_label = label('', 'api-meta')
+        self.meta_label.set_ellipsize(Pango.EllipsizeMode.END)
+        head.pack_start(self.meta_label, False, False, 0)
+        self.response_stack = Gtk.Stack()
+        response_switcher = Gtk.StackSwitcher(stack=self.response_stack)
+        response_switcher.get_style_context().add_class('api-tabs')
+        response_switcher.set_homogeneous(False)
+        copy = button('Copy', lambda _: self.copy_response(), 'outline')
+        copy.set_tooltip_text('Copy the response body')
+        head.pack_end(copy, False, False, 0)
+        head.pack_end(response_switcher, False, False, 0)
+        bottom.pack_start(api_scroll(head, vertical=False), False, False, 0)
+        self.body_view, self.response_buffer = source_view(editable=False)
+        self.headers_view, self.headers_buffer = source_view(editable=False)
+        empty = label('Send the request to see its response here.', 'api-hint')
+        empty.set_valign(Gtk.Align.START)
+        empty.set_margin_top(14)
+        empty.set_margin_start(20)
+        self.response_stack.add_titled(api_scroll(self.body_view), 'body', 'Body')
+        self.response_stack.add_titled(api_scroll(self.headers_view), 'headers', 'Headers')
+        self.response_area = Gtk.Stack()  # The hint until the first response, then the response's Body and Headers.
+        self.response_area.add_named(empty, 'empty')
+        self.response_area.add_named(self.response_stack, 'result')
+        self.response_switcher = response_switcher
+        response_switcher.set_no_show_all(True)
+        bottom.pack_start(self.response_area, True, True, 0)
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        self.paned.pack1(top, True, False)
+        self.paned.pack2(bottom, True, False)
+        self.paned.set_position(260)
+        self.pack_start(self.paned, True, True, 0)
+        status = Gtk.Box(spacing=4)
+        status.get_style_context().add_class('editor-status')
+        status.pack_start(label(f'API request  ·  {workspace.project["name"]}'), False, False, 6)
+        self.env_label = label('')
+        self.env_label.set_ellipsize(Pango.EllipsizeMode.END)
+        status.pack_start(self.env_label, False, False, 8)
+        self.message_label = label('')
+        self.message_label.set_ellipsize(Pango.EllipsizeMode.END)
+        status.pack_start(self.message_label, True, True, 8)
+        self.pack_start(status, False, False, 0)
+        self.show_all()  # A stack ignores switching to a child that isn't shown yet: show them before load() picks.
+        self.load()
+
+    def padded(self, child):
+        child.set_margin_start(20)
+        child.set_margin_end(20)
+        child.set_margin_top(10)
+        child.set_margin_bottom(10)
+        return child
+
+    def auth_panel(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.auth_chips = choice_chips(API_AUTHS, 'none', lambda kind: (self.auth_stack.set_visible_child_name(kind), self.changed()))
+        box.pack_start(self.auth_chips, False, False, 0)
+        self.auth_stack = Gtk.Stack()
+        self.auth_stack.add_named(wrapped('No authorization is sent. Add headers yourself, or pick a type above.', 'api-hint', 50), 'none')
+
+        def field(placeholder, secret=False):
+            entry = Gtk.Entry(placeholder_text=placeholder, visibility=not secret)
+            entry.get_style_context().add_class('api-field')
+            entry.connect('changed', lambda _: self.changed())
+            return entry
+        self.token_entry = field('Token, such as {{token}}')
+        bearer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        bearer.pack_start(self.token_entry, False, False, 0)
+        bearer.pack_start(label('Sent as  Authorization: Bearer <token>', 'api-hint'), False, False, 0)
+        self.auth_stack.add_named(bearer, 'bearer')
+        self.user_entry, self.password_entry = field('Username'), field('Password', secret=True)
+        basic = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for widget in (self.user_entry, self.password_entry, label('Sent as  Authorization: Basic <base64>', 'api-hint')):
+            basic.pack_start(widget, False, False, 0)
+        self.auth_stack.add_named(basic, 'basic')
+        self.key_entry, self.value_entry = field('Key, such as X-API-Key'), field('Value, such as {{apiKey}}')
+        self.key_in = choice_chips((('header', 'Header'), ('query', 'Query parameter')), 'header', lambda _: self.changed())
+        apikey = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for widget in (self.key_entry, self.value_entry, self.key_in):
+            apikey.pack_start(widget, False, False, 0)
+        self.auth_stack.add_named(apikey, 'apikey')
+        box.pack_start(self.auth_stack, False, False, 0)
+        return box
+
+    def body_panel(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.body_chips = choice_chips(API_BODIES, 'none', self.body_type_changed)
+        box.pack_start(api_scroll(self.padded(self.body_chips), vertical=False), False, False, 0)
+        self.body_chips.set_margin_bottom(0)
+        self.body_stack = Gtk.Stack()
+        self.body_stack.add_named(self.padded(label('This request sends no body.', 'api-hint')), 'none')
+        self.body_text, self.body_buffer = source_view('json')
+        self.body_buffer.connect('changed', lambda *_: self.changed())
+        holder = api_scroll(self.body_text)
+        holder.get_style_context().add_class('api-body')
+        self.body_stack.add_named(holder, 'text')
+        self.form = KeyValues(self.changed, 'Field', 'Value')
+        self.body_stack.add_named(api_scroll(self.padded(self.form)), 'form')
+        box.pack_start(self.body_stack, True, True, 0)
+        return box
+
+    def body_type_changed(self, kind):
+        self.body_stack.set_visible_child_name('text' if kind in ('json', 'text') else 'form' if kind in ('urlencoded', 'form') else 'none')
+        language = GtkSource.LanguageManager.get_default().get_language('json') if kind == 'json' else None
+        self.body_buffer.set_language(language)
+        self.changed()
+
+    def load(self):
+        data, self.loading = self.data, True
+        self.name_entry.set_text('' if data['name'] == 'New request' else data['name'])  # The placeholder says it.
+        self.folder_label.set_text(data['folder'])
+        self.folder_label.set_visible(bool(data['folder']))
+        self.set_method(data['method'])
+        self.url_entry.set_text(data['url'])
+        self.params.set(data['params'])
+        self.headers.set(data['headers'])
+        auth = data['auth']
+        self.auth_chips.set_value(auth['type'])
+        self.auth_stack.set_visible_child_name(auth['type'])
+        self.token_entry.set_text(auth['token'])
+        self.user_entry.set_text(auth['username'])
+        self.password_entry.set_text(auth['password'])
+        self.key_entry.set_text(auth['key'])
+        self.value_entry.set_text(auth['value'])
+        self.key_in.set_value(auth['in'])
+        body = data['body']
+        self.body_chips.set_value(body['type'])
+        self.body_type_changed(body['type'])
+        self.body_buffer.set_text(body['text'])
+        self.form.set(body['form'])
+        self.loading = self.dirty = False
+        self.request_stack.set_visible_child_name('body' if body['type'] != 'none' and not data['params'] else 'params')
+        self.update_title()
+        self.update_environment()
+
+    def collect(self):
+        """The request as the widgets show it."""
+        return clean_api_request({
+            'name': self.name_entry.get_text().strip() or 'New request', 'folder': self.data['folder'],
+            'method': self.method_label.get_text(), 'url': self.url_entry.get_text(),
+            'params': self.params.get(), 'headers': self.headers.get(),
+            'auth': {'type': self.auth_chips.value, 'token': self.token_entry.get_text(), 'username': self.user_entry.get_text(),
+                     'password': self.password_entry.get_text(), 'key': self.key_entry.get_text(), 'value': self.value_entry.get_text(),
+                     'in': self.key_in.value},
+            'body': {'type': self.body_chips.value,
+                     'text': self.body_buffer.get_text(self.body_buffer.get_start_iter(), self.body_buffer.get_end_iter(), True),
+                     'form': self.form.get()}})
+
+    def set_method(self, method):
+        self.method_label.set_text(method)
+        context = self.method_label.get_style_context()
+        for name in [c for c in context.list_classes() if c.startswith('method-')]:
+            context.remove_class(name)
+        context.add_class(method_style(method))
+        if getattr(self, 'tab_dot_label', None):  # The tab's dot takes the method's color too.
+            dot = self.tab_dot_label.get_style_context()
+            for name in [c for c in dot.list_classes() if c.startswith('method-')]:
+                dot.remove_class(name)
+            dot.add_class(method_style(method))
+            self.tab_dot = [method_style(method)]
+
+    def pick_method(self):
+        menu = Gtk.Popover(relative_to=self.method_button, position=Gtk.PositionType.BOTTOM)
+        menu.get_style_context().add_class('session-menu')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        for method in API_METHODS:
+            row = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+            row.get_style_context().add_class('menu-row')
+            row.add(label(method, method_style(method)))
+            row.connect('clicked', lambda _, m=method: (menu.popdown(), self.set_method(m), self.changed()))
+            box.pack_start(row, False, False, 0)
+        box.show_all()
+        menu.add(box)
+        menu.popup()
+
+    def changed(self, *_):
+        if self.loading:
+            return
+        self.dirty = True
+        self.active_at = time.time()
+        self.update_title()
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+        self.save_timer = GLib.timeout_add(500, self.save)
+
+    def save(self):
+        self.save_timer = None
+        if not self.dirty:
+            return False
+        try:
+            self.data = self.collect()
+            write_private_json(self.path, self.data)
+        except OSError as error:
+            self.flash(f'Could not save: {error.strerror or error}', error=True)
+            return False
+        self.dirty = False
+        self.workspace.api_changed()
+        return False
+
+    def update_title(self):
+        text = self.name_entry.get_text().strip() or 'New request'
+        if self.title.get_text() != text:
+            self.title.set_text(text)
+            self.title.set_width_chars(min(len(text), 28))
+
+    def update_environment(self):
+        active = read_api_environments(self.workspace.project)['active']
+        self.env_label.set_text(f'Environment: {active}' if active else 'No environment')
+
+    def send(self):
+        if self.sending is not None:  # Cancel: the answer, when it comes, is ignored.
+            self.sending = None
+            self.send_button.set_label('Send')
+            self.flash('Cancelled')
+            return
+        request = self.collect()
+        prepared = build_api_request(request, self.workspace.api_variables())
+        if not request['url'].strip():
+            self.flash('Type a URL first', error=True)
+            self.url_entry.grab_focus()
+            return
+        if prepared['missing']:
+            active = read_api_environments(self.workspace.project)['active']
+            names = ', '.join('{{' + name + '}}' for name in prepared['missing'][:3])
+            self.flash(f'{names} has no value in {"“" + active + "”" if active else "any environment: pick one"}', error=True)
+            return
+        token = self.sending = object()
+        self.send_button.set_label('Cancel')
+        self.status_label.hide()
+        self.meta_label.set_text(f'Sending {prepared["method"]} {prepared["url"][:80]}…')
+        in_background(lambda: send_api_request(prepared), lambda result, error: self.received(token, result, error))
+
+    def received(self, token, result, error):
+        if token is not self.sending:
+            return  # Cancelled, sent again, or closed.
+        self.sending = None
+        self.send_button.set_label('Send')
+        result = result or {'error': str(error)}
+        context = self.status_label.get_style_context()
+        for name in ('ok', 'warn', 'del'):
+            context.remove_class(name)
+        if 'error' in result:
+            self.status_label.set_text('Failed')
+            context.add_class('del')
+            self.status_label.show()
+            self.meta_label.set_text('')
+            self.response_buffer.set_language(None)
+            self.response_buffer.set_text(f'Could not get a response:\n\n{result["error"]}')
+            self.headers_buffer.set_text('')
+            self.show_response()
+            return
+        status = result['status']
+        self.status_label.set_text(f'{status} {result["reason"]}'.strip())
+        context.add_class('ok' if status < 300 else 'warn' if status < 400 else 'del')
+        self.status_label.show()
+        size = byte_text(len(result['body'])) + (' (cut off)' if result['truncated'] else '')
+        self.meta_label.set_text(f'{result["elapsed"]} ms  ·  {size}')
+        text, language = format_api_body(result['body'], result['headers'])
+        manager = GtkSource.LanguageManager.get_default()
+        self.response_buffer.set_language(manager.get_language(language) if language else None)
+        self.response_buffer.set_text(text)
+        self.headers_buffer.set_text('\n'.join(f'{k}: {v}' for k, v in result['headers']))
+        self.show_response()
+
+    def show_response(self):
+        if self.response_area.get_visible_child_name() == 'empty':
+            self.response_area.set_visible_child_name('result')
+            self.response_stack.set_visible_child_name('body')
+            self.response_switcher.set_no_show_all(False)
+            self.response_switcher.show_all()
+
+    def copy_response(self):
+        text = self.response_buffer.get_text(self.response_buffer.get_start_iter(), self.response_buffer.get_end_iter(), True)
+        if text:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+            self.flash('Copied')
+
+    def restyle(self):
+        for buffer in (self.body_buffer, self.response_buffer, self.headers_buffer):
+            buffer.set_style_scheme(editor_scheme())
+
+    def flash(self, text, error=False):
+        self.message_label.set_text(text)
+        context = self.message_label.get_style_context()
+        context.add_class('del') if error else context.remove_class('del')
+        if self.flash_timer:
+            GLib.source_remove(self.flash_timer)
+        self.flash_timer = GLib.timeout_add_seconds(6 if error else 3, lambda: (self.message_label.set_text(''), setattr(self, 'flash_timer', None)) and False)
+
+    def focus(self):
+        self.url_entry.grab_focus()
+
+    def close(self):
+        self.sending = None
+        for timer in (self.save_timer, self.flash_timer):
+            if timer:
+                GLib.source_remove(timer)
+        self.save_timer = self.flash_timer = None
+        self.save() if self.dirty else None
+
+
+class ApiEnvironment(Gtk.Box):
+    """An environment's variables in a tab. {{name}} in a request takes its value from the environment in use."""
+
+    def __init__(self, workspace, name):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.get_style_context().add_class('api-page')
+        self.workspace, self.window, self.term = workspace, workspace.window, None
+        self.env_name = name
+        self.path = 'env:' + name
+        self.save_timer = self.flash_timer = None
+        self.dirty = self.loading = False
+        self.active_at = time.time()
+        self.error = None
+        self.title = label('')
+        self.name_entry = Gtk.Entry(placeholder_text='Environment name')
+        self.name_entry.get_style_context().add_class('api-name')
+        self.name_entry.connect('activate', lambda _: self.rename())
+        self.name_entry.connect('focus-out-event', lambda *_: self.rename() and False)
+        self.pack_start(self.name_entry, False, False, 0)
+        row = Gtk.Box(spacing=10)
+        row.get_style_context().add_class('api-bar')
+        row.pack_start(wrapped('Use {{name}} in a URL, parameter, header, auth field or body.', 'api-hint', 40), True, True, 0)
+        self.use_button = button('', lambda _: self.toggle_active(), 'outline')
+        row.pack_end(self.use_button, False, False, 0)
+        self.pack_start(row, False, False, 0)
+        self.values = KeyValues(self.changed, 'Variable', 'Value')
+        self.values.set_margin_start(20)
+        self.values.set_margin_end(20)
+        self.values.set_margin_top(6)
+        self.pack_start(api_scroll(self.values), True, True, 0)
+        status = Gtk.Box(spacing=4)
+        status.get_style_context().add_class('editor-status')
+        status.pack_start(label(f'API environment  ·  {workspace.project["name"]}'), False, False, 6)
+        self.message_label = label('')
+        self.message_label.set_ellipsize(Pango.EllipsizeMode.END)
+        status.pack_start(self.message_label, True, True, 8)
+        self.pack_start(status, False, False, 0)
+        self.load()
+
+    def load(self):
+        data = read_api_environments(self.workspace.project)
+        self.loading = True
+        self.name_entry.set_text(self.env_name)
+        self.values.set(data['environments'].get(self.env_name, []))
+        self.loading = self.dirty = False
+        self.title.set_text(self.env_name)
+        self.update_active()
+
+    def update_active(self):
+        active = read_api_environments(self.workspace.project)['active'] == self.env_name
+        self.use_button.set_label('In use  ·  stop using' if active else 'Use this environment')
+
+    def toggle_active(self):
+        active = read_api_environments(self.workspace.project)['active'] == self.env_name
+        self.workspace.set_api_environment(None if active else self.env_name)
+
+    def changed(self):
+        if self.loading:
+            return
+        self.dirty = True
+        self.active_at = time.time()
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+        self.save_timer = GLib.timeout_add(500, self.save)
+
+    def save(self):
+        self.save_timer = None
+        if not self.dirty:
+            return False
+        data = read_api_environments(self.workspace.project)
+        data['environments'][self.env_name] = self.values.get()
+        try:
+            write_api_environments(self.workspace.project, data)
+        except OSError as error:
+            self.flash(f'Could not save: {error.strerror or error}')
+            return False
+        self.dirty = False
+        self.workspace.api_changed()
+        return False
+
+    def rename(self):
+        name = self.name_entry.get_text().strip()
+        if not name or name == self.env_name:
+            self.name_entry.set_text(self.env_name)
+            return False
+        self.save()
+        data = read_api_environments(self.workspace.project)
+        if name in data['environments']:
+            self.flash(f'“{name}” already exists')
+            self.name_entry.set_text(self.env_name)
+            return False
+        data['environments'][name] = data['environments'].pop(self.env_name, self.values.get())
+        if data['active'] == self.env_name:
+            data['active'] = name
+        try:
+            write_api_environments(self.workspace.project, data)
+        except OSError as error:
+            self.flash(f'Could not rename: {error.strerror or error}')
+            return False
+        self.env_name, self.path = name, 'env:' + name
+        self.title.set_text(name)
+        self.workspace.api_changed()
+        return False
+
+    def flash(self, text):
+        self.message_label.set_text(text)
+        self.message_label.get_style_context().add_class('del')
+        if self.flash_timer:
+            GLib.source_remove(self.flash_timer)
+        self.flash_timer = GLib.timeout_add_seconds(6, lambda: (self.message_label.set_text(''), setattr(self, 'flash_timer', None)) and False)
+
+    def restyle(self):
+        pass
+
+    def focus(self):
+        (self.values.rows[0].key if self.values.rows else self.name_entry).grab_focus()
+
+    def close(self):
+        for timer in (self.save_timer, self.flash_timer):
+            if timer:
+                GLib.source_remove(timer)
+        self.save_timer = self.flash_timer = None
+        self.save() if self.dirty else None
+
+
+class ApiPanel(Gtk.Box):
+    """The API group's side panel: the environment in use, search, the open tabs, saved requests by collection, and the
+    environments."""
+    row = staticmethod(panel_row)
+
+    def __init__(self, workspace):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        for style in ('explorer', 'sessions-panel'):
+            self.get_style_context().add_class(style)
+        self.workspace = workspace
+        self.window = workspace.window
+        head = Gtk.Box(spacing=2)
+        head.get_style_context().add_class('explorer-head')
+        head.pack_start(label('API', 'section'), True, True, 0)
+        for icon, tip, callback in (('request-add', 'New request', workspace.new_api_request),
+                                    ('import', 'Import a Postman collection or environment…', workspace.import_postman)):
+            tool = Gtk.Button()
+            tool.add(icon_image(icon, 14, self.window))
+            tool.set_tooltip_text(tip)
+            tool.get_style_context().add_class('explorer-tool')
+            tool.connect('clicked', lambda _, c=callback: c())
+            head.pack_start(tool, False, False, 0)
+        self.pack_start(head, False, False, 0)
+        self.env_button = Gtk.Button()
+        self.env_button.get_style_context().add_class('api-env')
+        env = Gtk.Box(spacing=8)
+        env.pack_start(label('●', 'api-tab'), False, False, 0)
+        self.env_name = label('', 'session-title')
+        self.env_name.set_ellipsize(Pango.EllipsizeMode.END)
+        env.pack_start(self.env_name, True, True, 0)
+        env.pack_end(icon_image('chevron-down', 12, color='#71717a'), False, False, 0)
+        self.env_button.add(env)
+        self.env_button.set_tooltip_text('The environment whose {{variables}} requests use')
+        self.env_button.connect('clicked', lambda _: self.environment_menu())
+        self.pack_start(self.env_button, False, False, 0)
+        self.search = Gtk.Entry(placeholder_text='Search requests')
+        self.search.get_style_context().add_class('session-search')
+        self.search.connect('changed', lambda _: self.render())
+        self.search.connect('key-press-event', lambda e, ev: Gdk.keyval_name(ev.keyval) == 'Escape' and (e.set_text('') or True))
+        self.pack_start(self.search, False, False, 0)
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(self.list)
+        self.pack_start(scroll, True, True, 0)
+        self.render()
+
+    def environment_menu(self):
+        workspace = self.workspace
+        data = read_api_environments(workspace.project)
+        menu = Gtk.Popover(relative_to=self.env_button, position=Gtk.PositionType.BOTTOM)
+        menu.get_style_context().add_class('session-menu')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        box.pack_start(label('ENVIRONMENT', 'menu-header'), False, False, 0)
+
+        def row(text, callback, hint=''):
+            item = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+            item.get_style_context().add_class('menu-row')
+            line = Gtk.Box(spacing=10)
+            line.pack_start(label(text), True, True, 0)
+            line.pack_end(label(hint, 'menu-hint'), False, False, 0)
+            item.add(line)
+            item.connect('clicked', lambda _: (menu.popdown(), callback()))
+            box.pack_start(item, False, False, 0)
+        row('No environment', lambda: workspace.set_api_environment(None), 'in use' if data['active'] is None else '')
+        for name in sorted(data['environments']):
+            row(name, lambda n=name: workspace.set_api_environment(n), 'in use' if name == data['active'] else '')
+        box.pack_start(Gtk.Separator(), False, False, 0)
+        row('New environment…', workspace.new_api_environment)
+        box.show_all()
+        menu.add(box)
+        menu.popup()
+
+    def render(self):
+        """Rebuild the lists from the open tabs and the saved files, filtered by the search text."""
+        for child in self.list.get_children():
+            child.destroy()
+        workspace = self.workspace
+        query = self.search.get_text().strip().lower()
+        envs = read_api_environments(workspace.project)
+        self.env_name.set_text(envs['active'] or 'No environment')
+        current = workspace.api_page()
+
+        def matches(request):
+            return not query or any(query in request[key].lower() for key in ('name', 'url', 'folder', 'method'))
+        opened = sorted([p for p in workspace.api_pages() if isinstance(p, ApiRequest)], key=lambda p: p.active_at, reverse=True)
+        open_rows = [p for p in opened if matches(p.collect())]
+        self.list.pack_start(label(f'OPEN  ·  {len(open_rows)}', 'session-section'), False, False, 0)
+        for page in open_rows:
+            method = page.method_label.get_text()
+            self.list.pack_start(self.request_row(page.path, method, page.title.get_text(), lambda p=page: workspace.select_page(p),
+                                                  page.url_entry.get_text(), current=page is current), False, False, 0)
+        if not open_rows:
+            self.list.pack_start(wrapped('No matching request' if query else 'No requests open', 'session-empty'), False, False, 0)
+        shown = {p.path for p in opened}
+        saved = [r for r in list_api_requests(api_dir(workspace.project)) if r['path'] not in shown and matches(r['request'])]
+        folders = {}
+        for item in saved:
+            folders.setdefault(item['request']['folder'], []).append(item)
+        for folder in sorted(folders, key=lambda f: (f == '', f.lower())):
+            items = sorted(folders[folder], key=lambda r: r['request']['name'].lower()) if folder else folders[folder]
+            self.list.pack_start(label(f'{(folder or "Saved").upper()}  ·  {len(items)}', 'session-section'), False, False, 0)
+            for item in items[:500]:
+                request = item['request']
+                self.list.pack_start(self.request_row(item['path'], request['method'], request['name'],
+                                                      lambda p=item['path']: workspace.open_api_request(p), request['url']), False, False, 0)
+        if not saved and not query:
+            self.list.pack_start(label('SAVED  ·  0', 'session-section'), False, False, 0)
+            self.list.pack_start(wrapped('New requests save as you type. Import a Postman export to bring yours over.', 'session-empty'),
+                                 False, False, 0)
+        names = sorted(envs['environments'])
+        self.list.pack_start(label(f'ENVIRONMENTS  ·  {len(names)}', 'session-section'), False, False, 0)
+        for name in names:
+            count = len([r for r in envs['environments'][name] if r[0]])
+            row = self.row('api-tab', name, 'in use' if name == envs['active'] else f'{count} variable{"s" if count != 1 else ""}',
+                           lambda n=name: workspace.open_api_environment(n), current=current is not None and current.path == 'env:' + name)
+            row.connect('button-press-event', lambda w, e, n=name: e.button == Gdk.BUTTON_SECONDARY and workspace.environment_row_menu(n, e, w))
+            self.list.pack_start(row, False, False, 0)
+        if not names:
+            self.list.pack_start(wrapped('None yet. Variables such as {{baseUrl}} take their values from one.', 'session-empty'), False, False, 0)
+        self.list.show_all()
+
+    def request_row(self, path, method, title, callback, url, current=False):
+        row = self.row(method_style(method), title, method, callback, tooltip=f'{method} {url}'.strip(), current=current)
+        row.connect('button-press-event', lambda w, e: e.button == Gdk.BUTTON_SECONDARY and self.workspace.api_menu(path, e, w))
+        return row
+
+
 class Editor(Gtk.Box):
     """A file in a tab: GtkSourceView in Nocturne colors, problems from the project's linter, format on save, find,
     and reload when the file changes on disk (agents edit files under you)."""
@@ -3854,10 +8111,17 @@ class Editor(Gtk.Box):
         self.workspace = workspace
         self.window = workspace.window
         self.path = path
+        self.is_markdown = Path(path).suffix.lower() in ('.md', '.mdx')
+        self.preview_mode = False
+        self.preview_dirty = True  # Rendered when the preview is shown, not on every keystroke behind it.
+        self.preview_tables = []
+        self.table_timer = None
         self.term = None
         self.problems = []
         self.lint_generation = 0
         self.lint_timer = self.disk_timer = self.flash_timer = None
+        self.speech_process = None
+        self.speech_generation = 0
         self.mtime = None
         self.monitor = None
         self.buffer = GtkSource.Buffer()
@@ -3883,8 +8147,6 @@ class Editor(Gtk.Box):
         self.view.set_tab_width(width if not tabs else 4)
         self.view.set_indent_width(-1)
         self.view.set_insert_spaces_instead_of_tabs(not tabs)
-        self.view.set_has_tooltip(True)
-        self.view.connect('query-tooltip', self.problem_tooltip)
         # A notice strip (file changed on disk), the find bar, the text, the problems list and a status line.
         self.notice = Gtk.Revealer()
         strip = Gtk.Box(spacing=8)
@@ -3917,7 +8179,39 @@ class Editor(Gtk.Box):
         self.search.connect('notify::occurrences-count', lambda *_: self.update_find_count())
         scroll = Gtk.ScrolledWindow()
         scroll.add(self.view)
-        self.pack_start(scroll, True, True, 0)
+        self.editor_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
+        self.editor_stack.add_named(scroll, 'source')
+        if self.is_markdown:
+            self.preview_buffer = Gtk.TextBuffer()
+            self.preview_view = Gtk.TextView.new_with_buffer(self.preview_buffer)
+            self.preview_view.set_editable(False)
+            self.preview_view.set_cursor_visible(False)
+            self.preview_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            for prop, value in (('left-margin', 24), ('right-margin', 24), ('top-margin', 20), ('bottom-margin', 20)):
+                self.preview_view.set_property(prop, value)
+            self.preview_view.get_style_context().add_class('markdown-preview')
+            for tag, color, weight, scale, style in (
+                    ('h1', '#fafafa', Pango.Weight.BOLD, 1.55, Pango.Style.NORMAL),
+                    ('h2', '#fafafa', Pango.Weight.BOLD, 1.35, Pango.Style.NORMAL),
+                    ('h3', '#fafafa', Pango.Weight.BOLD, 1.18, Pango.Style.NORMAL),
+                    ('h4', '#fafafa', Pango.Weight.BOLD, 1.08, Pango.Style.NORMAL),
+                    ('strong', '#fafafa', Pango.Weight.BOLD, 1.0, Pango.Style.NORMAL),
+                    ('emphasis', '#e4e4e7', Pango.Weight.NORMAL, 1.0, Pango.Style.ITALIC),
+                    ('code', '#fafafa', Pango.Weight.NORMAL, 0.96, Pango.Style.NORMAL),
+                    ('link', '#8dd4d0', Pango.Weight.NORMAL, 1.0, Pango.Style.NORMAL),
+                    ('quote', '#a1a1aa', Pango.Weight.NORMAL, 1.0, Pango.Style.ITALIC),
+                    ('muted', '#a1a1aa', Pango.Weight.NORMAL, 0.94, Pango.Style.NORMAL)):
+                self.preview_buffer.create_tag(tag, foreground=tone(color), weight=weight, scale=scale, style=style)
+            self.preview_buffer.get_tag_table().lookup('code').props.family = MONO_FONT.get_family()
+            self.preview_buffer.create_tag('code-block', foreground=tone('#e4e4e7'), background=tone('#0c0c0e'),
+                                           family=MONO_FONT.get_family())
+            # No visible effect; toggling it on a table's anchor makes the view measure that line again.
+            self.preview_buffer.create_tag('table-line', rise=0)
+            preview_scroll = Gtk.ScrolledWindow()
+            preview_scroll.add(self.preview_view)
+            self.editor_stack.add_named(preview_scroll, 'preview')
+            self.editor_stack.connect('size-allocate', self.on_preview_resized)
+        self.pack_start(self.editor_stack, True, True, 0)
         self.problem_panel = Gtk.Revealer()
         panel = Gtk.ScrolledWindow()
         panel.get_style_context().add_class('problems')
@@ -3939,6 +8233,11 @@ class Editor(Gtk.Box):
         self.problem_button.set_tooltip_text('Problems')
         self.problem_button.connect('toggled', lambda b: self.problem_panel.set_reveal_child(b.get_active()))
         status.pack_end(self.problem_button, False, False, 0)
+        if self.is_markdown:
+            self.preview_button = Gtk.ToggleButton(label='Preview')
+            self.preview_button.set_tooltip_text('Show formatted Markdown')
+            self.preview_button.connect('toggled', self.toggle_markdown_preview)
+            status.pack_end(self.preview_button, False, False, 0)
         self.format_toggle = Gtk.ToggleButton(label='Format on save', active=self.window.settings['format_on_save'])
         self.format_toggle.get_style_context().add_class('chip')
         self.format_toggle.set_tooltip_text('Format with the project formatter (Prettier, Ruff, Black…) when saving. Applies to every file.')
@@ -3947,12 +8246,15 @@ class Editor(Gtk.Box):
         format_button = button('Format', lambda _: self.format())
         format_button.set_tooltip_text('Format document  ·  Ctrl+Shift+I')
         status.pack_end(format_button, False, False, 0)
+        self.speech_button = button('Read aloud', lambda _: self.toggle_read_aloud())
+        self.speech_button.set_tooltip_text('Read selected text, or the whole file; click again to stop')
+        status.pack_end(self.speech_button, False, False, 0)
         self.cursor_label = label('')
         for text in (self.indent, 'UTF-8', self.language.get_name() if self.language else 'Plain text'):
             status.pack_end(label(text), False, False, 8)
         status.pack_end(self.cursor_label, False, False, 8)
         self.pack_start(status, False, False, 0)
-        self.buffer.connect('changed', lambda *_: self.schedule_lint())
+        self.buffer.connect('changed', self.on_buffer_changed)
         self.buffer.connect('modified-changed', lambda *_: self.update_title())
         self.buffer.connect('notify::cursor-position', lambda *_: self.update_cursor())
         self.title = label('')
@@ -3961,6 +8263,372 @@ class Editor(Gtk.Box):
         self.watch()
         self.set_problems([], '')
         GLib.idle_add(self.lint)
+
+    def on_buffer_changed(self, *_):
+        self.schedule_lint()
+        if self.is_markdown:
+            self.render_markdown()
+
+    def toggle_read_aloud(self):
+        """Speak the visible selection or document with the offline neural voice."""
+        if self.speech_process is not None:
+            self.stop_reading()
+            return
+        source = self.preview_buffer if self.preview_mode else self.buffer
+        bounds = source.get_selection_bounds() or source.get_bounds()
+        spoken = (self.preview_text(*bounds) if self.preview_mode else source.get_text(*bounds, False)).strip()
+        if not spoken:
+            self.flash('Nothing to read', error=True)
+            return
+        command = speech_command()
+        if not command:
+            self.flash('Read aloud voice unavailable; run build.py --install', error=True)
+            return
+        previous = getattr(self.window, 'speech_editor', None)
+        if previous and previous is not self:
+            previous.stop_reading()
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                       start_new_session=True)
+        except OSError as error:
+            self.flash(f'Could not start speech: {error.strerror or error}', error=True)
+            return
+        self.speech_generation += 1
+        generation = self.speech_generation
+        self.speech_process = process
+        self.window.speech_editor = self
+        self.speech_button.set_label('Stop reading')
+        self.speech_button.set_tooltip_text('Stop reading this file aloud')
+
+        def wait_for_speech():
+            try:
+                _, error = process.communicate(input=spoken.encode('utf-8'))
+                reason = error.decode('utf-8', errors='replace').strip().splitlines()
+                status = process.returncode
+            except (OSError, ValueError) as failure:
+                reason = [str(failure)]
+                status = -1
+            GLib.idle_add(self.speech_finished, generation, status, reason[0][:160] if reason else '')
+
+        threading.Thread(target=wait_for_speech, daemon=True).start()
+
+    def stop_reading(self):
+        process = self.speech_process
+        if process is None:
+            return
+        self.speech_generation += 1
+        self.speech_process = None
+        if getattr(self.window, 'speech_editor', None) is self:
+            self.window.speech_editor = None
+        self.speech_button.set_label('Read aloud')
+        self.speech_button.set_tooltip_text('Read selected text, or the whole file; click again to stop')
+        try:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+        except OSError:
+            pass  # It finished between poll() and terminate().
+
+    def speech_finished(self, generation, status, error):
+        if generation != self.speech_generation:
+            return False
+        self.speech_process = None
+        if getattr(self.window, 'speech_editor', None) is self:
+            self.window.speech_editor = None
+        self.speech_button.set_label('Read aloud')
+        self.speech_button.set_tooltip_text('Read selected text, or the whole file; click again to stop')
+        if status:
+            self.flash(f'Read aloud failed: {error or "speech engine exited"}', error=True)
+        return False
+
+    def toggle_markdown_preview(self, button):
+        self.preview_mode = button.get_active()
+        if self.preview_mode and self.preview_dirty:
+            self.render_markdown()
+        self.editor_stack.set_visible_child_name('preview' if self.preview_mode else 'source')
+        button.set_label('Edit' if self.preview_mode else 'Preview')
+        button.set_tooltip_text('Edit Markdown source' if self.preview_mode else 'Show formatted Markdown')
+
+    MD_PREVIEW_INLINE = re.compile(r'(`[^`]+`|\*\*.+?\*\*|__.+?__|(?<![*\w])\*[^*\s][^*]*\*(?!\*)|!?\[([^]]+)\]\([^)]+\))')
+    MD_TABLE_RULE = re.compile(r'^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$')
+
+    @staticmethod
+    def table_cells(line):
+        """A table row's cells: split on pipes that are neither escaped nor inside a code span."""
+        cells, cell, code, index = [], [], False, 0
+        line = line.strip()
+        while index < len(line):
+            char = line[index]
+            if char == '\\' and line[index + 1:index + 2] == '|':
+                cell.append('|')
+                index += 2
+                continue
+            if char == '`':
+                code = not code
+            if char == '|' and not code:
+                cells.append(''.join(cell).strip())
+                cell = []
+            else:
+                cell.append(char)
+            index += 1
+        cells.append(''.join(cell).strip())
+        if line.startswith('|'):
+            cells = cells[1:]
+        if line.endswith('|') and not line.endswith('\\|') and cells:
+            cells = cells[:-1]
+        return cells
+
+    def preview_markup(self, text):
+        """Pango markup for a table cell, styled like the preview's own inline tags."""
+        out, position = [], 0
+        for token in self.MD_PREVIEW_INLINE.finditer(text):
+            out.append(GLib.markup_escape_text(text[position:token.start()]))
+            value = token.group(0)
+            if value.startswith('`'):
+                mono = GLib.markup_escape_text(MONO_FONT.get_family() or '')
+                out.append(f'<span font_family="{mono}" size="96%" foreground="{tone("#fafafa")}">'
+                           f'{GLib.markup_escape_text(value[1:-1])}</span>')
+            elif value.startswith(('**', '__')):
+                out.append(f'<span weight="bold" foreground="{tone("#fafafa")}">{self.preview_markup(value[2:-2])}</span>')
+            elif value.startswith('*'):
+                out.append(f'<i>{self.preview_markup(value[1:-1])}</i>')
+            else:
+                out.append(f'<span foreground="{tone("#8dd4d0")}">{GLib.markup_escape_text(token.group(2))}</span>')
+            position = token.end()
+        out.append(GLib.markup_escape_text(text[position:]))
+        return ''.join(out)
+
+    def add_preview_table(self, rows, aligns):
+        """A table as a grid of wrapped cells anchored in the preview; columns are sized to the view by size_tables()."""
+        buffer = self.preview_buffer
+        anchor = buffer.create_child_anchor(buffer.get_end_iter())
+        frame = Gtk.Box()
+        frame.get_style_context().add_class('md-table')
+        grid = Gtk.Grid(row_spacing=1, column_spacing=1)
+        frame.add(grid)
+        width = max(len(row) for row in rows)
+        columns = [[] for _ in range(width)]
+        for y, row in enumerate(rows):
+            for x in range(width):
+                text = row[x] if x < len(row) else ''
+                cell = Gtk.Box()
+                cell.get_style_context().add_class('md-head' if y == 0 else 'md-cell')
+                label = Gtk.Label(xalign={'center': 0.5, 'right': 1.0}.get(aligns[x] if x < len(aligns) else '', 0.0), yalign=0)
+                label.set_markup(self.preview_markup(text))
+                label.set_line_wrap(True)
+                label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                label.set_max_width_chars(1)  # Natural width = the width size_tables() requests.
+                label.set_selectable(True)
+                label.set_can_focus(False)
+                cell.pack_start(label, True, True, 0)
+                grid.attach(cell, x, y, 1, 1)
+                columns[x].append(label)
+        frame.show_all()
+        self.preview_view.add_child_at_anchor(frame, anchor)
+        self.preview_tables.append({'anchor': anchor, 'columns': columns,
+                                    'text': '\n'.join(', '.join(cell for cell in row if cell) for row in rows)})
+        buffer.insert(buffer.get_end_iter(), '\n')
+
+    def size_tables(self, *_):
+        """Fit each table's columns to the preview: natural widths when they fit, otherwise shared like a browser does."""
+        self.table_timer = None
+        if not getattr(self, 'preview_tables', None):
+            return False
+        available = self.editor_stack.get_allocated_width() - 48 - 16  # Margins and the scrollbar.
+        if available < 100:
+            return False
+        padding = 22  # Cell padding (10px each side) and the grid line.
+        layout = self.preview_view.create_pango_layout('')
+        for table in self.preview_tables:
+            natural, minimum = [], []
+            for labels in table['columns']:
+                widest = longest = 0
+                for label in labels:
+                    layout.set_markup(label.get_label(), -1)
+                    widest = max(widest, layout.get_pixel_size()[0])
+                    words = sorted(label.get_text().split(), key=len)
+                    if words:
+                        layout.set_text(words[-1], -1)
+                        longest = max(longest, layout.get_pixel_size()[0])
+                natural.append(widest + padding + 2)
+                minimum.append(min(longest, 180) + padding + 2)
+            if sum(natural) <= available:
+                widths = natural
+            else:
+                spare = max(0, available - sum(minimum))
+                extra = sum(n - m for n, m in zip(natural, minimum)) or 1
+                widths = [m + int(spare * (n - m) / extra) for n, m in zip(natural, minimum)]
+            for labels, width in zip(table['columns'], widths):
+                for label in labels:
+                    label.set_size_request(max(24, width - padding), -1)
+            # GTK 3's text view keeps a line's height from the child's first size, so a table that got narrower
+            # columns (taller) or wider ones (shorter) would sit at the bottom of a stale, much taller line.
+            buffer = self.preview_buffer
+            start = buffer.get_iter_at_child_anchor(table['anchor'])
+            end = start.copy()
+            end.forward_char()
+            buffer.remove_tag_by_name('table-line', start, end)
+            buffer.apply_tag_by_name('table-line', start, end)
+        return False
+
+    def on_preview_resized(self, stack, allocation):
+        if allocation.width != getattr(self, 'tables_width', None):
+            self.tables_width = allocation.width
+            if self.table_timer is None and self.preview_tables:
+                self.table_timer = GLib.idle_add(self.size_tables)
+
+    def preview_text(self, start, end):
+        """The preview's text between two iters, with each table read as its rows."""
+        pieces = self.preview_buffer.get_slice(start, end, False).split('\ufffc')
+        found, it = [], start.copy()
+        while it.compare(end) < 0:
+            anchor = it.get_child_anchor()
+            if anchor is not None:
+                found.append(next((t['text'] for t in self.preview_tables if t['anchor'] == anchor), ''))
+            if not it.forward_find_char(lambda char, *_: char == '\ufffc', None, end):
+                break
+        return pieces[0] + ''.join((found[i] if i < len(found) else '') + piece for i, piece in enumerate(pieces[1:]))
+
+    def is_table(self, line, following):
+        """Whether a line is a table header: a pipe, then a delimiter row with as many cells."""
+        return ('|' in line and bool(self.MD_TABLE_RULE.match(following))
+                and len(self.table_cells(line)) == len(self.table_cells(following)))
+
+    def render_markdown(self):
+        """Render Markdown blocks (headings, paragraphs, lists, quotes, code, rules and tables) into the read-only preview."""
+        if not self.is_markdown or not hasattr(self, 'preview_buffer'):
+            return
+        if not self.preview_mode:
+            self.preview_dirty = True
+            return
+        self.preview_dirty = False
+        buffer = self.preview_buffer
+        buffer.set_text('')
+        self.preview_tables = []
+        inline = self.MD_PREVIEW_INLINE
+        gap = [False]
+
+        def append(value, tag=None):
+            if value:
+                end = buffer.get_end_iter()
+                if tag:
+                    buffer.insert_with_tags_by_name(end, value, tag)
+                else:
+                    buffer.insert(end, value)
+
+        def block():
+            """Start a block: one blank line after the previous block, never more."""
+            if gap[0] and buffer.get_char_count():
+                append('\n')
+            gap[0] = False
+
+        def styled(content):
+            position = 0
+            for token in inline.finditer(content):
+                append(content[position:token.start()])
+                value = token.group(0)
+                if value.startswith('`'):
+                    append(value[1:-1], 'code')
+                elif value.startswith(('**', '__')):
+                    append(value[2:-2], 'strong')
+                elif value.startswith('*'):
+                    append(value[1:-1], 'emphasis')
+                else:
+                    append(token.group(2), 'link')
+                position = token.end()
+            append(content[position:])
+
+        def special(line, following=''):
+            """Whether a line starts a block of its own, so it doesn't continue a paragraph."""
+            return bool(not line.strip() or re.match(r'^\s*(```|~~~|#{1,6}\s|>|[-+*]\s|\d+[.)]\s)', line)
+                        or re.match(r'^\s*([-*_])(?:\s*\1){2,}\s*$', line)
+                        or self.is_table(line, following))
+
+        def joined(parts):
+            """Soft-wrapped source lines as one paragraph; two trailing spaces or a backslash keep the break."""
+            text = ''
+            for index, part in enumerate(parts):
+                hard = part.endswith('  ') or part.endswith('\\')
+                text += part.rstrip().rstrip('\\').strip() if index else part.rstrip().rstrip('\\').lstrip()
+                if index < len(parts) - 1:
+                    text += '\n' if hard else ' '
+            return text
+
+        lines = self.text().splitlines()
+        index, fenced = 0, False
+        while index < len(lines):
+            raw = lines[index]
+            line = raw.rstrip()
+            following = lines[index + 1] if index + 1 < len(lines) else ''
+            index += 1
+            if re.match(r'^\s*(```|~~~)', line):
+                if not fenced:
+                    block()
+                else:
+                    gap[0] = True
+                fenced = not fenced
+                continue
+            if fenced:
+                append(line + '\n', 'code-block')
+                continue
+            if not line.strip():
+                gap[0] = True
+                continue
+            heading = re.match(r'^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$', line)
+            if heading:
+                gap[0] = True
+                block()
+                append(heading.group(2).strip() + '\n', f'h{min(len(heading.group(1)), 4)}')
+                gap[0] = True
+                continue
+            if re.match(r'^\s*([-*_])(?:\s*\1){2,}\s*$', line):
+                block()
+                append('────────────────────────────────────────\n', 'muted')
+                gap[0] = True
+                continue
+            if self.is_table(line, following):
+                header, rule = self.table_cells(line), self.table_cells(following)
+                aligns = ['center' if c.startswith(':') and c.endswith(':') else 'right' if c.endswith(':') else 'left'
+                          for c in rule]
+                rows = [header]
+                index += 1
+                while index < len(lines) and lines[index].strip() and '|' in lines[index]:
+                    rows.append(self.table_cells(lines[index])[:len(header)])
+                    index += 1
+                gap[0] = True
+                block()
+                self.add_preview_table(rows, aligns)
+                gap[0] = True
+                continue
+            quote = re.match(r'^\s*>\s?(.*)$', line)
+            if quote:
+                block()
+                append('│ ' + quote.group(1) + '\n', 'quote')
+                continue
+            item = re.match(r'^(\s*)([-+*]|\d+[.)])\s+(.*)$', line)
+            if item:
+                block()
+                parts = [item.group(3)]
+                while (index < len(lines) and lines[index].strip()
+                       and not special(lines[index], lines[index + 1] if index + 1 < len(lines) else '')):
+                    parts.append(lines[index])
+                    index += 1
+                marker = '• ' if item.group(2) in '-+*' else item.group(2) + ' '
+                append(item.group(1) + marker)
+                styled(joined(parts))
+                append('\n')
+                continue
+            block()
+            parts = [raw]
+            while (index < len(lines) and lines[index].strip()
+                   and not special(lines[index], lines[index + 1] if index + 1 < len(lines) else '')):
+                parts.append(lines[index])
+                index += 1
+            styled(joined(parts))
+            append('\n')
+            gap[0] = True
+        if self.preview_tables:
+            self.size_tables()
 
     # File
 
@@ -4087,6 +8755,7 @@ class Editor(Gtk.Box):
         self.flash_timer = GLib.timeout_add_seconds(6 if error else 3, lambda: (self.message_label.set_text(''), setattr(self, 'flash_timer', None)) and False)
 
     def close(self):
+        self.stop_reading()
         for timer in (self.lint_timer, self.disk_timer, self.flash_timer):
             if timer:
                 GLib.source_remove(timer)
@@ -4205,7 +8874,7 @@ class Editor(Gtk.Box):
             row = Gtk.ListBoxRow()
             row.problem = problem
             line = Gtk.Box(spacing=10)
-            line.pack_start(label('✖' if problem['severity'] == 'error' else '▲', 'del' if problem['severity'] == 'error' else 'warn'), False, False, 0)
+            line.pack_start(icon_image('x-circle' if problem['severity'] == 'error' else 'warning', 14, color='#ef8195' if problem['severity'] == 'error' else '#e7ca8b'), False, False, 0)
             text = label(problem['message'].splitlines()[0] if problem['message'] else '')
             text.set_ellipsize(Pango.EllipsizeMode.END)
             line.pack_start(text, True, True, 0)
@@ -4221,7 +8890,21 @@ class Editor(Gtk.Box):
         self.problem_list.show_all()
         errors = sum(p['severity'] == 'error' for p in problems)
         warnings = len(problems) - errors
-        self.problem_button.set_label(f'{source + "  " if source else ""}✖ {errors}  ▲ {warnings}' if source or problems else 'No linter')
+        old = self.problem_button.get_child()
+        if old is not None:
+            old.destroy()
+        summary = Gtk.Box(spacing=5)
+        if source or problems:
+            if source:
+                summary.pack_start(label(source), False, False, 4)
+            summary.pack_start(icon_image('x-circle', 12, color='#ef8195'), False, False, 0)
+            summary.pack_start(label(str(errors)), False, False, 0)
+            summary.pack_start(icon_image('warning', 12, color='#e7ca8b'), False, False, 4)
+            summary.pack_start(label(str(warnings)), False, False, 0)
+        else:
+            summary.pack_start(label('No linter'), False, False, 0)
+        self.problem_button.add(summary)
+        summary.show_all()
         context = self.problem_button.get_style_context()
         for name in ('del', 'warn', 'ok', 'muted'):
             context.remove_class(name)
@@ -4233,19 +8916,6 @@ class Editor(Gtk.Box):
             self.buffer.place_cursor(self.iter_at(problem['line'], problem['col']))
             self.view.scroll_to_mark(self.buffer.get_insert(), 0.2, False, 0, 0)
             self.view.grab_focus()
-
-    def problem_tooltip(self, view, x, y, keyboard, tooltip):
-        bx, by = view.window_to_buffer_coords(Gtk.TextWindowType.TEXT, x, y)
-        found, it = view.get_iter_at_location(bx, by)
-        if not found:
-            return False
-        line, column = it.get_line() + 1, it.get_line_offset() + 1
-        hits = [p for p in self.problems if p['line'] <= line <= p['end_line']
-                and (p['line'] < line or p['col'] <= column + 1) and (p['end_line'] > line or column <= max(p['end_col'], p['col'] + 1))]
-        if not hits:
-            return False
-        tooltip.set_text('\n'.join(f'{p["message"]}' + (f'  ({p["rule"]})' if p['rule'] else '') for p in hits))
-        return True
 
     # Find
 
@@ -4314,6 +8984,1433 @@ def session_argv(command, requires=None):
     return [shell, '-i', '-c', script]
 
 
+IDLE_SLEEP = 15 * 60  # An agent tab idle this long stops its CLI to free memory; opening the tab resumes the conversation.
+SLEEP_KINDS = ('claude', 'codex', 'gemini')
+RESIDENT_HELPERS = re.compile(r'mcp|codex-code-mode-host|node_repl|cua-repl', re.I)  # Started with every agent; not its work.
+# What VTE sends the child on its own (focus in/out, replies to terminal queries) and mouse reports: none of it is typing.
+TERMINAL_REPLIES = re.compile(r'(?:\x1b\[[IO]|\x1b\[[?>=]?[\d;]*[cRn]|\x1b\[\??[\d;]*\$y|\x1b\[<[\d;]*[Mm]'
+                              r'|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\)+')
+
+
+def note_input(term, text):
+    """Remember when the user last typed into an agent tab (agent_idle() reads it)."""
+    if not TERMINAL_REPLIES.fullmatch(text or ''):
+        term.input_at = time.time()
+        note_typing(term, TERMINAL_REPLIES.sub('', text))
+
+
+def session_processes(sid):
+    """The processes of one terminal's session (the session id is its wrapper shell's pid): pid → (ppid, command line)."""
+    found = {}
+    try:
+        entries = list(os.scandir('/proc'))
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = Path(entry.path, 'stat').read_text()
+            fields = stat[stat.rindex(')') + 2:].split()  # state, ppid, pgrp, session, ...
+            if int(fields[3]) != sid:
+                continue
+            args = Path(entry.path, 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace').strip()
+            found[int(entry.name)] = (int(fields[1]), args)
+        except (OSError, ValueError, IndexError):
+            continue
+    return found
+
+
+def session_busy(sid, processes=None):
+    """True when an agent's session runs work besides the CLI and its MCP servers (a dev server, a background
+    command): stopping the agent would stop that too. processes is for tests."""
+    processes = session_processes(sid) if processes is None else processes
+    for pid, (ppid, args) in processes.items():
+        if pid == sid or ppid == sid:
+            continue  # The wrapper shell and the agent CLI itself.
+        seen = set()
+        while pid in processes and pid not in seen and pid != sid:
+            seen.add(pid)
+            parent, args = processes[pid]
+            if RESIDENT_HELPERS.search(args):
+                break
+            if parent == sid:
+                return True  # Reached the agent without passing a helper: the agent's own work.
+            pid = parent
+        else:
+            return True  # Orphaned work in the session.
+    return False
+
+
+def agent_idle(term, now):
+    """An agent waits at its prompt with nothing typed since its last turn ended, and has been quiet for IDLE_SLEEP."""
+    typed, ended = getattr(term, 'input_at', None), getattr(term, 'turn_end_at', None)
+    if typed is not None and (ended is None or ended < typed):
+        return False  # A turn is running, or a draft waits in the prompt.
+    return now - max(term.spawned_at, typed or 0, ended or 0, getattr(term, 'output_at', 0)) >= IDLE_SLEEP
+
+
+def read_meminfo(path='/proc/meminfo'):
+    """Total, used (total minus available), available, swap total and swap used, in bytes."""
+    info = {}
+    try:
+        for line in Path(path).read_text().splitlines():
+            key, _, value = line.partition(':')
+            info[key] = int(value.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    total, available = info.get('MemTotal', 0), info.get('MemAvailable', info.get('MemFree', 0))
+    swap = info.get('SwapTotal', 0)
+    return {'total': total, 'used': total - available, 'available': available, 'swap': swap,
+            'swap_used': swap - info.get('SwapFree', swap)}
+
+
+def size_text(count):
+    gb = count / 2 ** 30
+    return f'{gb:.1f} GB' if gb >= 10 else f'{gb:.2f} GB' if gb >= 1 else f'{count / 2 ** 20:.0f} MB'
+
+
+def cgroup_unit(path):
+    """The systemd unit a process runs in and its slice, from its cgroup path: ('app.slice', 'app-…-12296.scope')."""
+    parts = [p for p in path.strip().split('/') if p]
+    for index in range(len(parts) - 1, -1, -1):
+        if parts[index].endswith(('.scope', '.service')) and not parts[index].startswith('user@'):
+            return (parts[index - 1] if index else ''), parts[index]
+    return ('user@' if any(p.startswith('user@') for p in parts) else ''), ''
+
+
+def unit_app(unit):
+    """The application id in a unit name: app-gnome-google\\x2dchrome-12296.scope → google-chrome."""
+    name = re.sub(r'^(app-(gnome|flatpak|kde)-|app-|dbus-:[\d.]+-)', '', unit)
+    name = re.sub(r'(-\d+)?\.(scope|service)$', '', name)
+    return re.sub(r'@.*$', '', name).replace('\\x2d', '-')  # Instance names: org.gnome.Shell@wayland.
+
+
+DESKTOP_APPS = ('org.gnome.SettingsDaemon', 'org.gnome.Shell', 'org.gnome.Evolution', 'org.freedesktop', 'gnome-', 'xdg-')
+
+
+def memory_report(proc='/proc', own=None):
+    """Every process's memory with its session and systemd unit (an app, a terminal's scope, a desktop service), read in
+    the background. A process counts its proportional share (PSS) when readable, else its resident size."""
+    own = os.getpid() if own is None else own
+    page = os.sysconf('SC_PAGE_SIZE')
+    processes = []
+    try:
+        entries = [e for e in os.scandir(proc) if e.name.isdigit()]
+    except OSError:
+        entries = []
+    for entry in entries:
+        pid = int(entry.name)
+        try:
+            size = None
+            try:
+                for line in Path(entry.path, 'smaps_rollup').read_text().splitlines():
+                    if line.startswith('Pss:'):
+                        size = int(line.split()[1]) * 1024
+                        break
+            except OSError:
+                pass
+            if size is None:
+                size = int(Path(entry.path, 'statm').read_text().split()[1]) * page
+            if not size:
+                continue  # Kernel threads.
+            name = Path(entry.path, 'comm').read_text().strip()
+            stat = Path(entry.path, 'stat').read_text()
+            sid = int(stat[stat.rindex(')') + 2:].split()[3])
+            cgroup = Path(entry.path, 'cgroup').read_text().splitlines()
+            path = next((line.split(':', 2)[2] for line in cgroup if line.startswith('0::')), '')
+        except (OSError, ValueError, IndexError):
+            continue
+        slice_, unit = cgroup_unit(path) if '/user@' in path else ('system', 'system')
+        processes.append({'pid': pid, 'sid': sid, 'slice': slice_, 'unit': unit or 'other', 'name': name, 'bytes': size})
+    return {'memory': read_meminfo(Path(proc, 'meminfo')), 'processes': processes, 'own': own}
+
+
+def memory_groups(report, sessions):
+    """(session groups, app groups, desktop groups), largest first. A terminal tab (sessions: the pid of its shell → tab)
+    owns the processes of its session; the rest group by app, two units of one app (Chrome) merging by name later."""
+    tabs, units = {}, {}
+    for process in report['processes']:
+        key = ('tab', process['sid']) if process['sid'] in sessions else ('unit', process['unit'])
+        group = (tabs if key[0] == 'tab' else units).setdefault(key[1], {
+            'unit': process['unit'], 'slice': process['slice'], 'pids': [], 'bytes': 0, 'names': {}, 'own': False,
+            'session': sessions.get(process['sid'])})
+        group['pids'].append(process['pid'])
+        group['bytes'] += process['bytes']
+        group['names'][process['name']] = group['names'].get(process['name'], 0) + process['bytes']
+        group['own'] = group['own'] or process['pid'] == report['own']
+    apps, desktop = [], []
+    for group in units.values():
+        app = unit_app(group['unit'])
+        if group['own'] or app == CAPTURE_APP_ID:
+            group['own'] = True
+            apps.append(group)
+        elif group['slice'] == 'app.slice' and group['unit'].startswith('app-') and not app.startswith(DESKTOP_APPS) \
+                or group['unit'].startswith('libpod-'):
+            apps.append(group)
+        else:
+            desktop.append(group)
+    order = lambda groups: sorted(groups, key=lambda g: -g['bytes'])
+    return order(tabs.values()), order(apps), order(desktop)
+
+
+def stop_unit(unit, done, bus=None):
+    """Stop an app's systemd scope the way the desktop does (SIGTERM, then SIGKILL after its timeout). bus is for tests."""
+    def finished(connection, result):
+        try:
+            connection.call_finish(result)
+            done(None)
+        except GLib.Error as error:
+            done(error.message)
+    try:
+        bus = bus or Gio.bus_get_sync(Gio.BusType.SESSION)
+        bus.call('org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'StopUnit',
+                 GLib.Variant('(ss)', (unit, 'replace')), GLib.VariantType('(o)'), Gio.DBusCallFlags.NO_AUTO_START, 5000,
+                 None, finished)
+    except GLib.Error as error:
+        done(error.message)
+
+
+def shell_idle(term, now, processes=None):
+    """A shell tab with nothing running in it (only the shell itself), untouched and silent for IDLE_SLEEP."""
+    if now - max(term.spawned_at, getattr(term, 'input_at', None) or 0, getattr(term, 'output_at', 0)) < IDLE_SLEEP:
+        return False
+    processes = session_processes(term.pid) if processes is None else processes
+    return not set(processes) - {term.pid}
+
+
+def signal_session(sid, number):
+    for pid in session_processes(sid):
+        if pid != os.getpid():
+            try:
+                os.kill(pid, number)
+            except OSError:
+                pass
+
+
+SESSION_SLICE = 'nocturne.slice'  # Every terminal runs in it, so together they can't starve the desktop or Nocturne's UI.
+SESSION_RAM_SHARE, SESSION_SWAP_SHARE = 0.6, 0.5
+
+
+def session_memory_limits(meminfo='/proc/meminfo'):
+    """What all terminals may use together, in bytes: (RAM, swap). Past that they slow down; nothing is killed."""
+    sizes = {}
+    with open(meminfo) as file:
+        for line in file:
+            name, _, value = line.partition(':')
+            if name in ('MemTotal', 'SwapTotal'):
+                sizes[name] = int(value.split()[0]) * 1024
+    return int(sizes['MemTotal'] * SESSION_RAM_SHARE), int(sizes.get('SwapTotal', 0) * SESSION_SWAP_SHARE)
+
+
+def contain_session(pid, bus=None):
+    """Move a terminal's process into SESSION_SLICE, under its memory limits. Asynchronous; without a systemd user
+    manager it is only logged, and the terminal works the same. bus is for tests."""
+    def call(method, signature, args, reply, then=None):
+        def done(connection, result):
+            try:
+                connection.call_finish(result)
+            except GLib.Error as error:
+                log('memory', f'{method}: {error.message}')
+                return
+            if then:
+                then()
+        bus.call('org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', method,
+                 GLib.Variant(signature, args), reply, Gio.DBusCallFlags.NO_AUTO_START, 5000, None, done)
+
+    try:
+        bus = bus or Gio.bus_get_sync(Gio.BusType.SESSION)
+        ram, swap = session_memory_limits()
+    except (GLib.Error, OSError, ValueError, KeyError) as error:
+        log('memory', f'terminals run without a memory limit: {error}')
+        return
+    scope = [('PIDs', GLib.Variant('au', [pid])), ('Slice', GLib.Variant('s', SESSION_SLICE)),
+             ('CollectMode', GLib.Variant('s', 'inactive-or-failed'))]
+    limits = [('MemoryHigh', GLib.Variant('t', ram)), ('MemorySwapMax', GLib.Variant('t', swap))]
+    call('StartTransientUnit', '(ssa(sv)a(sa(sv)))', (f'nocturne-{secrets.token_hex(6)}.scope', 'fail', scope, []),
+         GLib.VariantType('(o)'), lambda: call('SetUnitProperties', '(sba(sv))', (SESSION_SLICE, True, limits), None))
+
+
+CHAT_WIDTH = 780  # Width of the chat column: the messages and the message box line up inside it.
+CHAT_POLL = 1000  # ms between reads of the tab's conversation while its chat is on screen.
+CHAT_ITEMS = 300  # Newest items drawn at first: a user message, an answer, or a folded run of tool calls. The rest of the conversation is drawn CHAT_EARLIER at a time when the scroll reaches the top.
+CHAT_EARLIER = 100
+TOOL_RESULT_CHARS = 2000  # Most of what a tool printed that the desktop chat keeps.
+TOOL_RESULT_LINES = 8  # Lines of it a step shows.
+CHAT_PENDING = 60  # Seconds a message just sent stays drawn while the CLI's file doesn't hold it yet (longer while a turn runs: a follow-up waits there until the CLI reads it).
+CHOICE_RECHECK = 1400  # ms after an option's keys before the chat looks whether the CLI took them.
+CHOICE_TRIES = 3  # Most times the chat presses an option's keys again.
+
+
+def chat_same_text(sent, recorded):
+    """Whether the CLI's recorded prompt is the one the chat sent: the CLI turns an attached image's path into an
+    `[Image #N]` placeholder and may re-wrap spaces, so compare without them. An image-only send shows as '3 images'."""
+    plain = lambda text: ' '.join(re.sub(r'\[Image #\d+\]', ' ', text).split())
+    sent, recorded = plain(sent), plain(recorded)
+    if re.fullmatch(r'\d+ images?', sent) and not recorded:
+        return True
+    return bool(sent) and sent == recorded
+CHAT_SENT_GRACE = 6  # Seconds a message sent from the chat counts as a running turn before the prompt hook's marker shows.
+CHAT_SUGGESTIONS = ('Summarize this project', 'Find bugs in my last change', 'Explain how this code is organized')  # Fill the box, never send.
+CHAT_SWITCHABLE = ('claude', 'codex', 'gemini')  # Tabs whose model and skills the composer can pick.
+CHAT_WORKING = 15  # Seconds without terminal output after which a turn that never reported its end isn't called working.
+
+
+STEP_GROUPS = (  # (one, many, tool names): how a run of tool calls is summed up in the steps header ("Ran 2 commands").
+    ('Ran a command', 'Ran {} commands', ('bash', 'bashoutput', 'shell', 'exec_command', 'local_shell', 'shell_command', 'run_shell_command')),
+    ('Read a file', 'Read {} files', ('read', 'read_file', 'read_many_files', 'notebookread', 'list_directory', 'ls', 'view_image')),
+    ('Searched the code', 'Searched the code {} times', ('grep', 'glob', 'search_file_content', 'grep_search', 'toolsearch')),
+    ('Searched the web', 'Searched the web {} times', ('websearch', 'google_web_search')),
+    ('Fetched a page', 'Fetched {} pages', ('webfetch', 'web_fetch')),
+)
+STEP_OTHER = ('Used a tool', 'Used {} tools', ())
+STEP_SHELL = STEP_GROUPS[0]
+STEP_LINES = 14  # Lines of a command a step shows.
+
+
+def step_group(step):
+    call = step[3] if len(step) > 3 else None
+    name = ((call or {}).get('name') or step[0].split(' ')[0]).lower()
+    return next((group for group in STEP_GROUPS if name in group[2]), STEP_OTHER)
+
+
+def steps_title(steps):
+    """What a folded run of tool calls says, as Claude's chat does: "Ran 2 commands", "Ran a command, read 3 files"."""
+    counts = {}
+    for step in steps:
+        group = step_group(step)
+        counts[group] = counts.get(group, 0) + 1
+    parts = [(one if count == 1 else many.format(count)) for (one, many, _), count in list(counts.items())[:3]]
+    return ', '.join(parts[:1] + [part[:1].lower() + part[1:] for part in parts[1:]])
+
+
+def step_title(step):
+    """The line of one tool call in the opened card: the CLI's own description, else what it ran."""
+    text, call = step[0], step[3] if len(step) > 3 else None
+    if not call:
+        return text
+    if call['title']:
+        return call['title']
+    if call['detail']:
+        return one_line(call['detail'] if step_group(step) is STEP_SHELL else f"{call['name']} {call['detail']}", 90)
+    return call['name']
+
+
+def shell_markup(command):
+    """A shell command as Pango markup: command words green, quoted text yellow (palette colors through tone())."""
+    word, quoted = tone('#a6d8a0'), tone('#e7ca8b')
+    out, start = [], True
+    for found in re.finditer(r'("(?:[^"\\]|\\.)*"|\'[^\']*\')|(&&|\|\||[|;\n])|(\s+)|([^\s&|;"\']+)|(.)', command, re.S):
+        text = GLib.markup_escape_text(found.group(0))
+        if found.group(1):
+            out.append(f'<span foreground="{quoted}">{text}</span>')
+        elif found.group(4):
+            green = start and '=' not in found.group(4)
+            out.append(f'<span foreground="{word}">{text}</span>' if green else text)
+            start = False
+        else:
+            out.append(text)
+            start = start or bool(found.group(2))
+    return ''.join(out)
+
+
+def chat_items(messages):
+    """The conversation as chat items: ('user', text), ('assistant', text) or ('steps', [steps]); consecutive tool calls
+    fold into one item. A step is (one-line text, what the tool printed, whether that was an error, its tool_call() or None)."""
+    items = []
+    for message in messages:
+        if message['role'] == 'tool':
+            if message.get('code'):
+                items.append(('write', message['code']))
+                continue
+            step = (message['text'], message.get('result') or '', message.get('error', False), message.get('call'))
+            if items and items[-1][0] == 'steps':
+                items[-1][1].append(step)
+            else:
+                items.append(('steps', [step]))
+        else:
+            items.append((message['role'], message['text']))
+    return items
+
+
+class ChatView(Gtk.Box):
+    """The chat face of an agent tab (the header's Chat / CLI switch, asked for by the user 2026-12-17: "the chat ui is
+    just a wrapper of cli, anything typed there will be sent to cli"). It runs nothing: the conversation is read from the
+    CLI's own file (as the Chrome panel does), a message is typed into the tab's terminal by ChromeBridge.send() (the
+    same path, draft guard and resubmit included), and what the CLI asks (approvals, menus) shows as buttons that press
+    the option's key like the phone's modal. It sits over the tab's terminal, which keeps running underneath."""
+
+    def __init__(self, term):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.term = term
+        self.get_style_context().add_class('chat-view')
+        self.items, self.rows, self.pending, self.pending_rows = [], [], [], []
+        self.opened = set()  # Indexes of the open tool-call groups.
+        self.history, self.first = None, None  # What chat_history() carries between reads; the index of the oldest item drawn.
+        self.toned_light = LIGHT  # The style the rows' markup colors were written in; a hidden chat catches up when it is shown.
+        self.connect('map', lambda *_: self.retone())
+        self.open_steps = {}  # (group index, step index) -> whether that tool call is open; the first of a group starts open.
+        self.version, self.reading, self.timer, self.side = None, False, None, 0
+        self.ident = term.session.get('id')  # The conversation shown; /clear and /new move the tab to a new one.
+        self.ask_key, self.alert_cache, self.note, self.running = None, (None, None), None, False
+        name = AGENTS[term.kind]['label']
+        self.name = name
+        self.pages = Gtk.Stack()
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.column.set_margin_top(28)
+        self.column.set_margin_bottom(18)
+        self.empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.empty.set_valign(Gtk.Align.CENTER)
+        tile = Gtk.Box()
+        tile.get_style_context().add_class('chat-empty-icon')
+        tile.set_halign(Gtk.Align.CENTER)
+        tile.add(icon_image('sparkle', 24, self))
+        title = label(f'What can {name} do for you?', 'chat-empty-title')
+        title.set_xalign(0.5)
+        hint = label(f'Everything you send is typed into the {name} session, and its answers show here.', 'muted')
+        hint.set_xalign(0.5)
+        chips = Gtk.Box(spacing=8)
+        chips.set_halign(Gtk.Align.CENTER)
+        chips.set_margin_top(14)
+        for text in CHAT_SUGGESTIONS:
+            chip = Gtk.Button()
+            chip.get_style_context().add_class('chat-chip')
+            chip.add(Gtk.Label(label=text))
+            chip.connect('clicked', self.suggest, text)
+            chips.pack_start(chip, False, False, 0)
+        tile_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        tile_box.pack_start(tile, False, False, 0)
+        self.empty.pack_start(tile_box, False, False, 0)
+        self.empty.pack_start(title, False, False, 0)
+        self.empty.pack_start(hint, False, False, 0)
+        self.empty.pack_start(chips, False, False, 0)
+        self.pages.add_named(self.scroll, 'chat')
+        self.pages.add_named(self.empty, 'empty')
+        self.jump = Gtk.Button()
+        self.jump.get_style_context().add_class('chat-jump')
+        jump_box = Gtk.Box(spacing=6)
+        jump_box.pack_start(icon_image('arrow-down', 14, self), False, False, 0)
+        jump_box.pack_start(Gtk.Label(label='Jump to latest'), False, False, 0)
+        jump_box.show_all()  # The button is no_show_all: without this its content never shows and it is an empty pill.
+        self.jump.add(jump_box)
+        self.jump.set_halign(Gtk.Align.CENTER)
+        self.jump.set_valign(Gtk.Align.END)
+        self.jump.set_margin_bottom(12)
+        self.jump.set_no_show_all(True)
+        self.jump.connect('clicked', lambda _: self.scroll_end())
+        self.scroll.get_vadjustment().connect('value-changed', lambda *_: self.on_scroll())
+        self.scroll.get_vadjustment().connect('changed', lambda *_: self.update_jump())
+        stage = Gtk.Overlay()
+        stage.add(self.pages)
+        stage.add_overlay(self.jump)
+        # What the CLI asks (approvals, questions) is a compact card at the end of the conversation, where the CLI
+        # prints it: it scrolls with the messages, so nothing under it is out of reach.
+        self.ask = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.ask.get_style_context().add_class('chat-ask')
+        self.modal_title = label('', 'chat-ask-title')
+        self.modal_title.set_line_wrap(True)
+        self.modal_title.set_xalign(0)
+        self.modal_title.set_selectable(True)
+        self.modal_steps = Gtk.Box(spacing=6)
+        self.modal_context = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        head.get_style_context().add_class('chat-modal-head')
+        for part in (self.modal_steps, self.modal_title, self.modal_context):
+            head.pack_start(part, False, False, 0)
+        self.modal_foot = Gtk.Box(spacing=8)
+        self.modal_foot.get_style_context().add_class('chat-modal-foot')
+        self.modal = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.modal.get_style_context().add_class('chat-modal')
+        for part in (head, self.ask, self.modal_foot):
+            self.modal.pack_start(part, False, False, 0)
+        self.modal.set_margin_bottom(18)
+        self.modal.set_no_show_all(True)
+        self.stream = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.stream.pack_start(self.column, False, False, 0)
+        self.stream.pack_start(self.modal, False, False, 0)
+        self.scroll.add(self.stream)
+        self.pack_start(stage, True, True, 0)
+        self.footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.footer.set_margin_bottom(16)
+        self.status = label('', 'chat-status')
+        self.spinner = Gtk.Spinner()
+        self.status_row = Gtk.Box(spacing=8)
+        self.status_row.get_style_context().add_class('chat-status-row')
+        self.status_row.pack_start(self.spinner, False, False, 0)
+        self.status_row.pack_start(self.status, False, False, 0)
+        self.status_row.set_margin_start(4)
+        self.status_row.set_no_show_all(True)
+        self.view = Gtk.TextView()
+        self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.view.set_top_margin(4)
+        self.view.set_bottom_margin(4)
+        self.view.get_style_context().add_class('chat-input')
+        self.buffer = self.view.get_buffer()
+        editor = Gtk.ScrolledWindow()
+        editor.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.AUTOMATIC)  # NEVER made a wrapped line's width the box's minimum, so the column grew when the second line began.
+        editor.set_min_content_width(1)
+        editor.set_min_content_height(48)
+        editor.set_max_content_height(220)
+        editor.set_propagate_natural_height(True)
+        editor.add(self.view)
+        self.placeholder = label(f'Message {name}  ·  Enter sends, Shift+Enter adds a line', 'chat-hint')
+        self.placeholder.set_margin_top(4)
+        self.placeholder.set_halign(Gtk.Align.START)
+        self.placeholder.set_valign(Gtk.Align.START)
+        field = Gtk.Overlay()
+        field.add(editor)
+        field.add_overlay(self.placeholder)
+        field.set_overlay_pass_through(self.placeholder, True)
+        self.send_button = Gtk.Button()
+        self.send_icon = icon_image('send', 16, self, color='#18181c')
+        self.stop_icon = icon_image('square', 14, self)
+        self.stop_icon.set_no_show_all(True)
+        send_box = Gtk.Box()
+        send_box.pack_start(self.send_icon, True, True, 0)
+        send_box.pack_start(self.stop_icon, True, True, 0)
+        self.send_button.add(send_box)
+        self.send_button.get_style_context().add_class('chat-send')
+        self.send_button.set_sensitive(False)
+        self.send_button.connect('clicked', self.on_send_button)
+        tools = Gtk.Box(spacing=2)
+        self.attach_chip = self.tool_chip('image-plus', 'Attach', self.attach_files)
+        self.skills_chip = self.tool_chip('agent-tools', 'Skills', self.show_skills)
+        self.nocturne_chip = self.tool_chip('sparkle', 'Nocturne', lambda button: self.show_skills(button, True))
+        self.model_chip = self.tool_chip('', 'Model', self.show_models, chevron=True)
+        for chip in (self.attach_chip, self.skills_chip, self.nocturne_chip, self.model_chip):
+            tools.pack_start(chip, False, False, 0)
+        tools.pack_end(self.send_button, False, False, 0)
+        self.live, self.model_at, self.model_pop, self.skills_pop, self.dialog = None, 0, None, None, None
+        self.nocturne_pop = None
+        if term.kind not in CHAT_SWITCHABLE:  # Nocturne Agent has no /model and no skills to pick.
+            for chip in (self.skills_chip, self.nocturne_chip, self.model_chip):
+                chip.set_no_show_all(True)
+        self.changes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)  # The files the agent changed this turn.
+        self.changes.get_style_context().add_class('chat-changes')
+        self.changes.set_no_show_all(True)
+        self.changed, self.changes_open = (), False
+        self.images = []  # Saved image files pasted into the box; typed before the message as paths, as the phone's images are.
+        self.attachments = Gtk.Box(spacing=6)
+        self.attachments.set_no_show_all(True)
+        self.composer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.composer.get_style_context().add_class('chat-composer')
+        self.composer.pack_start(self.attachments, False, False, 0)
+        self.composer.pack_start(field, False, False, 0)
+        self.composer.pack_start(tools, False, False, 0)
+        for part in (self.status_row, self.changes, self.composer):
+            self.footer.pack_start(part, False, False, 0)
+        self.pack_end(self.footer, False, False, 0)
+        self.view.connect('key-press-event', self.on_key)
+        self.view.connect('focus-in-event', lambda *_: self.composer.get_style_context().add_class('focused') or False)
+        self.view.connect('focus-out-event', lambda *_: self.composer.get_style_context().remove_class('focused') or False)
+        self.buffer.connect('changed', self.typed)
+        self.connect('size-allocate', self.fit)
+        self.connect('map', self.on_map)
+        self.connect('unmap', self.on_unmap)
+        self.show_all()  # Everything is shown; the view itself starts hidden and Window.apply_chat_view() shows it.
+        self.pages.set_visible_child_name('empty')  # A stack takes only a shown child.
+        self.set_no_show_all(True)
+        self.hide()
+
+    # Layout: the column keeps CHAT_WIDTH at most, centered.
+    def fit(self, _, allocation):
+        side = max(24, (allocation.width - CHAT_WIDTH) // 2)
+        if side != self.side:
+            self.side = side
+            GLib.idle_add(self.apply_side)
+
+    def apply_side(self):
+        for part in (self.column, self.modal, self.footer):
+            part.set_margin_start(self.side)
+            part.set_margin_end(self.side)
+        return False
+
+    def window(self):
+        return self.term.workspace.window
+
+    def on_map(self, _):
+        self.refresh()
+        if not self.timer:
+            self.timer = GLib.timeout_add(CHAT_POLL, self.tick)
+        GLib.idle_add(self.focus_entry)
+
+    def on_unmap(self, _):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+
+    def tick(self):
+        if not self.get_mapped():
+            self.timer = None
+            return False
+        self.refresh()
+        return True
+
+    def focus_entry(self):
+        if self.get_mapped():
+            self.view.grab_focus()
+        return False
+
+    # The message box.
+    def typed(self, buffer):
+        text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+        self.placeholder.set_visible(not text)
+        self.update_send()
+
+    def update_send(self):
+        """The round button sends what is typed; with nothing typed while the CLI works it becomes Stop (Esc, the
+        interrupt every agent CLI takes)."""
+        text = self.buffer.get_text(self.buffer.get_start_iter(), self.buffer.get_end_iter(), False).strip()
+        stopping = not text and not self.images and self.running
+        self.send_icon.set_visible(not stopping)
+        self.stop_icon.set_visible(stopping)
+        context = self.send_button.get_style_context()
+        context.add_class('stop') if stopping else context.remove_class('stop')
+        self.send_button.set_sensitive(bool(text) or bool(self.images) or stopping)
+
+    def on_send_button(self, _):
+        if self.send_icon.get_visible():
+            self.send()
+        else:
+            self.term.feed_child(PHONE_KEYS['esc'])
+            self.term.stopped_at = time.time()  # An interrupted turn never runs the Stop hook, so no marker ends it.
+            GLib.timeout_add(700, lambda: self.refresh() and False)
+
+    def suggest(self, _, text):
+        self.buffer.set_text(text)
+        self.view.grab_focus()
+
+    def on_key(self, _, event):
+        mods = event.state & Gtk.accelerator_get_default_mod_mask()
+        if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and mods in (0, Gdk.ModifierType.CONTROL_MASK):
+            self.send()
+            return True
+        if event.keyval in (Gdk.KEY_v, Gdk.KEY_V) and mods in (Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
+            self.paste()
+            return True
+        return False
+
+    def paste(self):
+        """Ctrl+V: an image on the clipboard becomes an attachment, anything else pastes as text. The clipboard is
+        asked without waiting (a nested wait could freeze the window if its owner is slow)."""
+        self.view.grab_focus()
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_targets(self.pasted_targets)
+
+    def pasted_targets(self, clipboard, targets, *_):
+        if targets and Gtk.targets_include_image(targets, False):
+            clipboard.request_image(self.pasted_image)
+        else:
+            self.buffer.paste_clipboard(clipboard, None, True)
+
+    def pasted_image(self, clipboard, pixbuf, *_):
+        if pixbuf is None:
+            self.flash('The clipboard image could not be read.')
+            return
+
+        def save():
+            ok, data = pixbuf.save_to_bufferv('png', [], [])
+            if not ok:
+                raise ValueError('The clipboard image could not be converted.')
+            return phone_save_image(__import__('base64').b64encode(data).decode())
+
+        def done(path, error):
+            if error is not None:
+                self.flash(str(error) if isinstance(error, ValueError) else 'The clipboard image could not be saved.')
+                return
+            self.add_image(path)
+        in_background(save, done)
+
+    def tool_chip(self, icon, text, callback, chevron=False):
+        button = Gtk.Button()
+        button.get_style_context().add_class('chat-tool')
+        box = Gtk.Box(spacing=6)
+        if icon:
+            box.pack_start(icon_image(icon, 14, self), False, False, 0)
+        button.text = Gtk.Label(label=text)
+        box.pack_start(button.text, False, False, 0)
+        if chevron:
+            box.pack_start(icon_image('chevron-down', 12, self), False, False, 0)
+        button.add(box)
+        button.connect('clicked', callback)
+        return button
+
+    def popover(self, anchor, wide=300):
+        popover = Gtk.Popover.new(anchor)
+        popover.set_position(Gtk.PositionType.TOP)
+        popover.get_style_context().add_class('chat-pop')
+        popover.set_size_request(wide, -1)
+        return popover
+
+    def pop_row(self, name, description, current=False):
+        row = Gtk.Button()
+        row.get_style_context().add_class('chat-pop-row')
+        box = Gtk.Box(spacing=8)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        title = label(name, 'chat-pop-name')
+        title.set_xalign(0)
+        column.pack_start(title, False, False, 0)
+        if description:
+            more = label(description, 'chat-pop-desc')
+            more.set_xalign(0)
+            more.set_ellipsize(Pango.EllipsizeMode.END)
+            more.set_max_width_chars(46)
+            column.pack_start(more, False, False, 0)
+        box.pack_start(column, True, True, 0)
+        if current:
+            box.pack_end(icon_image('check', 14, self), False, False, 0)
+        row.add(box)
+        return row
+
+    # What the composer's toolbar offers: files, skills and the model.
+    def attach_files(self, _):
+        dialog = Gtk.FileChooserNative.new('Attach files', self.window(), Gtk.FileChooserAction.OPEN, 'Attach', 'Cancel')
+        dialog.set_select_multiple(True)
+
+        def answered(chooser, response):
+            if response == Gtk.ResponseType.ACCEPT:
+                for name in chooser.get_filenames():
+                    self.add_image(Path(name), Path(name).name)
+            self.dialog = None
+        dialog.connect('response', answered)
+        self.dialog = dialog  # Kept alive until it answers.
+        dialog.show()
+
+    def show_skills(self, button, nocturne=False):
+        """The Skills chip lists every skill but Nocturne's own; the Nocturne chip lists only those (`nocturne-init` shows as
+        `init`, the command typed is still the real `/nocturne-init`)."""
+        if nocturne:
+            if self.nocturne_pop is None:
+                self.nocturne_pop = self.popover(button, 340)
+            popover = self.nocturne_pop
+        else:
+            if self.skills_pop is None:
+                self.skills_pop = self.popover(button, 340)
+            popover = self.skills_pop
+        if popover.get_child() is not None:
+            popover.remove(popover.get_child())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text('Find a Nocturne skill' if nocturne else 'Find a skill')
+        status = label('Loading skills…', 'muted')
+        status.set_xalign(0)
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_min_content_height(40)
+        scroller.set_max_content_height(300)
+        scroller.set_propagate_natural_height(True)
+        scroller.add(rows)
+        for part in (search, status, scroller):
+            box.pack_start(part, False, False, 0)
+        popover.add(box)
+        box.show_all()
+        popover.popup()
+        search.grab_focus()
+        found = {'skills': [], 'prefix': '/'}
+
+        def fill(*_):
+            g_clear(rows)
+            needle = search.get_text().strip().lower()
+            shown = [skill for skill in found['skills'] if needle in f"{skill.get('name', '')} {skill.get('description', '')}".lower()]
+            for skill in shown:
+                full = str(skill.get('name', ''))
+                row = self.pop_row(found['prefix'] + (full[len('nocturne-'):] if nocturne else full), str(skill.get('description') or ''))
+                row.connect('clicked', lambda _, name=skill.get('name', ''): self.use_skill(popover, found['prefix'], name))
+                rows.pack_start(row, False, False, 0)
+            rows.show_all()
+            status.set_text('' if shown or not found['skills'] else 'No skills match.')
+            status.set_visible(bool(status.get_text()))
+
+        def loaded(result):
+            if result.get('error'):
+                status.set_text(result['error'])
+                return
+            found.update(skills=[skill for skill in result.get('skills') or []
+                                 if str(skill.get('name', '')).startswith('nocturne-') == nocturne], prefix=result.get('prefix') or '/')
+            status.set_text('')
+            fill()
+        search.connect('search-changed', fill)
+        PhoneBridge(self.window()).skills({'tab': ChromeBridge.tab_id(self.term)}, loaded)
+
+    def use_skill(self, popover, prefix, name):
+        popover.popdown()
+        self.buffer.insert(self.buffer.get_start_iter(), f'{prefix}{name} ')
+        self.view.grab_focus()
+
+    def show_models(self, button):
+        kind = self.term.kind
+        if self.model_pop is None:
+            self.model_pop = self.popover(button, 300)
+        popover = self.model_pop
+        if popover.get_child() is not None:
+            popover.remove(popover.get_child())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        current = (self.live or {}).get('match') or ''
+        for choice in agent_choices(kind)['models']:
+            row = self.pop_row(choice['label'], choice.get('description') or '', current=choice['id'] == current)
+            row.connect('clicked', lambda _, c=choice: self.pick_model(popover, kind, c))
+            box.pack_start(row, False, False, 0)
+        popover.add(box)
+        box.show_all()
+        popover.popup()
+
+    def pick_model(self, popover, kind, choice):
+        """The same switch as the phone's Settings: saved for new tabs and typed as /model into this tab's empty, idle prompt."""
+        popover.popdown()
+        result = PhoneBridge(self.window()).set_session({'cli': kind, 'model': choice['id'], 'tab': ChromeBridge.tab_id(self.term)})
+        if result.get('error'):
+            self.flash(result['error'])
+        elif result.get('note'):
+            self.flash(result['note'])
+        else:
+            self.model_chip.text.set_text(choice['label'])
+            self.live = {'match': choice['id'], 'label': choice['label'], 'model': choice['id']}
+            self.model_at = time.time() + 8  # Let the CLI answer before asking its file again.
+
+    def update_model(self):
+        """The model chip shows what the CLI really uses (live_setting()), read in the background every 15 s."""
+        if self.term.kind not in CHAT_SWITCHABLE or time.time() - self.model_at < 15:
+            return
+        self.model_at = time.time()
+        term = self.term
+
+        def done(live, error):
+            if error is None and self.get_parent() is not None:
+                self.live = live
+                self.model_chip.text.set_text((live or {}).get('label') or (live or {}).get('model') or 'Default')
+        in_background(lambda: live_setting(term.kind, term), done)
+
+    # The files the agent changed since your last message.
+    def update_changes(self):
+        files, seen = [], set()
+        for role, content in reversed(self.items):
+            if role == 'user':
+                break
+            path = content.get('path') if role == 'write' else None
+            if path and path not in seen:
+                seen.add(path)
+                files.append(path)
+        files.reverse()
+        if tuple(files) == self.changed:
+            return
+        self.changed = tuple(files)
+        g_clear(self.changes)
+        if not files:
+            self.changes.set_visible(False)
+            return
+        head = Gtk.Button()
+        row = Gtk.Box(spacing=8)
+        row.pack_start(icon_image('file', 14, self), False, False, 0)
+        row.pack_start(Gtk.Label(label=f'{len(files)} file{"" if len(files) == 1 else "s"} changed', xalign=0), True, True, 0)
+        row.pack_end(icon_image('chevron-down' if self.changes_open else 'chevron-right', 14, self), False, False, 0)
+        head.add(row)
+        head.connect('clicked', self.toggle_changes)
+        self.changes.pack_start(head, False, False, 0)
+        if self.changes_open:
+            for path in files:
+                item = Gtk.Button()
+                line = Gtk.Box(spacing=8)
+                name = Gtk.Label(label=Path(path).name, xalign=0)
+                name.get_style_context().add_class('chat-file')
+                line.pack_start(name, False, False, 0)
+                where = Gtk.Label(label=str(Path(path).parent) if str(Path(path).parent) != '.' else '', xalign=0)
+                where.set_ellipsize(Pango.EllipsizeMode.START)
+                line.pack_start(where, True, True, 0)
+                item.add(line)
+                item.connect('clicked', lambda _, p=path: self.open_changed(p))
+                self.changes.pack_start(item, False, False, 0)
+        for part in self.changes.get_children():
+            part.show_all()  # The bar is no_show_all: show_all() on it skips its parts, which left an empty strip.
+        self.changes.set_visible(True)
+
+    def toggle_changes(self, _):
+        self.changes_open = not self.changes_open
+        self.changed = ()
+        self.update_changes()
+
+    def open_changed(self, path):
+        workspace = self.term.workspace
+        base = str(Path.home()) if workspace.scratch else workspace.project['path']
+        full = path if os.path.isabs(path) else os.path.join(base, path)
+        if os.path.isfile(full):
+            workspace.open_file(full)
+        else:
+            self.flash(f'{path} is not on disk any more.')
+
+    def add_image(self, path, name=None):
+        self.images.append(path)
+        chip = Gtk.Box(spacing=6)
+        chip.get_style_context().add_class('chat-attach')
+        chip.pack_start(icon_image('image-plus', 14, self), False, False, 0)
+        chip.name = Gtk.Label(label=name or f'Image {len(self.images)}')
+        chip.numbered = name is None
+        chip.pack_start(chip.name, False, False, 0)
+        remove = Gtk.Button()
+        remove.get_style_context().add_class('chat-attach-x')
+        remove.add(icon_image('close', 12, self))
+        remove.connect('clicked', lambda _: self.remove_image(path))
+        chip.pack_start(remove, False, False, 0)
+        chip.path = path
+        self.attachments.pack_start(chip, False, False, 0)
+        chip.show_all()
+        self.attachments.set_visible(True)
+        self.update_send()
+
+    def remove_image(self, path):
+        self.images = [p for p in self.images if p != path]
+        for chip in self.attachments.get_children():
+            if getattr(chip, 'path', None) == path:
+                chip.destroy()
+        for number, chip in enumerate([c for c in self.attachments.get_children() if c.numbered], 1):
+            chip.name.set_text(f'Image {number}')
+        self.attachments.set_visible(bool(self.images))
+        self.update_send()
+
+    def send(self):
+        text = self.buffer.get_text(self.buffer.get_start_iter(), self.buffer.get_end_iter(), False).strip()
+        if not text and not self.images:
+            return
+        window = self.window()
+        images = list(self.images)
+        result = window.bridge.send({'tab': ChromeBridge.tab_id(self.term), 'text': text}, source='Chat', images=images)
+        if result.get('error'):
+            self.flash(result['error'])
+            window.notify(result['error'], 10)
+            return
+        self.buffer.set_text('')
+        for path in images:
+            self.remove_image(path)
+        text = text or f'{len(images)} image{"" if len(images) == 1 else "s"}'
+        self.pending.append((text, time.time()))
+        self.show_pending()
+        self.scroll_end()
+        GLib.timeout_add(900, lambda: self.refresh() and False)
+
+    def flash(self, text):
+        self.note = (text, time.time() + 10)
+        self.update_footer()
+
+    # Reading the conversation.
+    def refresh(self):
+        self.update_footer()
+        self.read()
+        return True
+
+    def reset(self):
+        """The CLI started a new conversation (/clear, /new): the chat is as empty as the CLI's screen."""
+        self.version, self.opened, self.open_steps, self.history, self.first = None, set(), {}, None, None
+        for row in [*self.rows, *self.pending_rows]:
+            row.destroy()
+        self.rows, self.pending_rows, self.pending, self.items = [], [], [], []
+        self.update_changes()
+        self.show_pending()
+        self.update_jump()
+
+    def read(self):
+        term = self.term
+        if self.reading or not term.session.get('id'):
+            return
+        if term.session['id'] != self.ident:
+            self.ident = term.session['id']
+            self.reset()
+        kind, ident, known, history = term.kind, term.session['id'], self.version, self.history
+        self.reading = True
+
+        def work():
+            path = bridge_file(kind, ident)
+            if path is None:
+                return None
+            info = path.stat()
+            version = f'{info.st_size}:{info.st_mtime_ns}'
+            if version == known:
+                return {'version': version, 'unchanged': True}
+            messages, state = chat_history(kind, path, history)
+            return {'version': version, 'messages': messages, 'history': state}
+
+        def done(result, error):
+            self.reading = False
+            if error is not None or not result or result.get('unchanged') or self.get_parent() is None:
+                return
+            self.version, self.history = result['version'], result['history']
+            self.render(chat_items(result['messages']))
+        in_background(work, done)
+
+    def at_end(self):
+        bar = self.scroll.get_vadjustment()
+        return bar.get_value() + bar.get_page_size() >= bar.get_upper() - 48
+
+    def render(self, items):
+        self.retone()  # New rows are written in the current style, so the old ones take it first.
+        follow = not self.rows or self.at_end()
+        first = self.first
+        if first is None or first > len(items):  # The first drawing, or a shorter conversation than the one drawn.
+            first = max(0, len(items) - CHAT_ITEMS)
+        if first != self.first:
+            for row in self.rows:
+                row.destroy()
+            self.rows, self.first = [], first
+        same = first
+        while same < min(len(items), len(self.items)) and items[same] == self.items[same]:
+            same += 1
+        for row in self.rows[same - first:]:
+            row.destroy()
+        del self.rows[same - first:]
+        for index in range(same, len(items)):
+            row = self.make_row(index, items[index])
+            self.column.pack_start(row, False, False, 0)
+            row.show_all()
+            self.rows.append(row)
+        self.items = items
+        self.update_changes()
+        self.opened = {i for i in self.opened if i < len(items)}
+        self.show_pending()
+        if follow:
+            self.scroll_end()
+
+    def retone(self):
+        """The Light / Dark switch: the rows stay and their markup colors change in place, so a long conversation costs a walk
+        over its labels, not hundreds of rows built again (that, and the CSS, were the 3 s freeze). A chat that is not on screen
+        takes the style when it is shown."""
+        if self.toned_light == LIGHT:
+            return
+        shift = palette_shift(self.toned_light)
+        self.toned_light = LIGHT
+        retone_labels(self, shift)
+
+    def style_changed(self):
+        """The window's style switched: the chat on screen takes it now, the others when they are shown or drawn."""
+        if self.get_mapped():
+            self.retone()
+
+    def redraw(self):
+        """Draw every row again: for a change of font, which the rows' markup carries too (the style switch uses retone())."""
+        self.toned_light = LIGHT
+        items = self.items
+        for row in self.rows:
+            row.destroy()
+        self.rows, self.items = [], []
+        if items:
+            self.render(items)
+
+    def load_earlier(self):
+        """Draw the conversation above what is drawn, CHAT_EARLIER items at a time, and keep the view where it was."""
+        if not self.first:
+            return
+        bar = self.scroll.get_vadjustment()
+        before, value = bar.get_upper(), bar.get_value()
+        start = max(0, self.first - CHAT_EARLIER)
+        for place, index in enumerate(range(start, self.first)):
+            row = self.make_row(index, self.items[index])
+            self.column.pack_start(row, False, False, 0)
+            self.column.reorder_child(row, place)
+            row.show_all()
+            self.rows.insert(place, row)
+        self.first = start
+        handler = []
+
+        def keep(adjustment):
+            adjustment.disconnect(handler[0])
+            adjustment.set_value(value + adjustment.get_upper() - before)
+        handler.append(bar.connect('changed', keep))
+        GLib.timeout_add(600, lambda: bar.handler_is_connected(handler[0]) and bar.disconnect(handler[0]) and False)
+
+    def on_scroll(self):
+        bar = self.scroll.get_vadjustment()
+        if self.first and bar.get_value() < 80 and bar.get_upper() > bar.get_page_size():
+            GLib.idle_add(lambda: self.load_earlier() and False)
+        self.update_jump()
+
+    def show_pending(self):
+        for row in self.pending_rows:
+            row.destroy()
+        self.pending_rows = []
+        now = time.time()
+        recent = [text for role, text in self.items[-12:] if role == 'user']
+        self.pending = [(text, at) for text, at in self.pending
+                        if (now - at < CHAT_PENDING or self.running) and not any(chat_same_text(text, seen) for seen in recent)]
+        for text, _ in self.pending:
+            row = self.user_row(text, True)
+            self.column.pack_start(row, False, False, 0)
+            row.show_all()
+            self.pending_rows.append(row)
+        self.pages.set_visible_child_name('chat' if self.items or self.pending else 'empty')
+
+    def update_jump(self):
+        self.jump.set_visible(bool(self.rows) and self.pages.get_visible_child_name() == 'chat' and not self.at_end())
+
+    def scroll_end(self):
+        bar = self.scroll.get_vadjustment()
+        GLib.timeout_add(80, lambda: bar.set_value(max(0, bar.get_upper() - bar.get_page_size())) and False)
+
+    # Rows.
+    def make_row(self, index, item):
+        role, content = item
+        if role == 'user':
+            return self.user_row(content, False)
+        if role == 'steps':
+            return self.steps_row(index, content)
+        if role == 'write':
+            diff = content.get('diff')
+            return chat_code_block(content['text'], path=content.get('path') or 'file', verb=content.get('verb') or '',
+                                   diff=diff or None, added=content.get('added', 0), removed=content.get('removed', 0))
+        return self.answer_row(content)
+
+    def answer_row(self, content):
+        """An answer spans the column as Markdown (no bubble); a copy icon appears while the pointer is over it."""
+        body = chat_markdown(content)
+        copy = Gtk.Button()
+        copy.get_style_context().add_class('chat-copy')
+        copy.add(icon_image('copy', 14, self))
+        copy.set_halign(Gtk.Align.END)  # In the answer's right padding, over its first line: it takes no height of its own.
+        copy.set_valign(Gtk.Align.START)
+        copy.connect('clicked', lambda _: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(content, -1))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        box.get_style_context().add_class('chat-answer')
+        box.pack_start(body, False, False, 0)
+        holder = Gtk.Overlay()
+        holder.add(box)
+        holder.add_overlay(copy)
+        row = Gtk.EventBox()
+        row.add(holder)
+        row.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+
+        def hover(_, event):
+            inside = event.type == Gdk.EventType.ENTER_NOTIFY or event.detail == Gdk.NotifyType.INFERIOR
+            context = copy.get_style_context()
+            context.add_class('shown') if inside else context.remove_class('shown')
+            return False
+        row.connect('enter-notify-event', hover)
+        row.connect('leave-notify-event', hover)
+        return row
+
+    @staticmethod
+    def user_row(text, pending):
+        shown = text if len(text) < 6000 else text[:6000] + '…'
+        bubble = Gtk.Label(label=shown, xalign=0)
+        bubble.set_line_wrap(True)
+        bubble.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        bubble.set_max_width_chars(72)
+        bubble.set_selectable(True)
+        bubble.get_style_context().add_class('chat-user')
+        if pending:
+            bubble.get_style_context().add_class('pending')
+        bubble.set_halign(Gtk.Align.END)
+        row = Gtk.Box()
+        row.pack_end(bubble, False, False, 0)
+        return row
+
+    def steps_row(self, index, steps):
+        """A run of tool calls, as Claude's chat draws it: "Ran 2 commands" folds a card with one row per call; each row
+        opens into the command in a box and what it printed below it (the first starts open)."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        head = Gtk.Button()
+        head.get_style_context().add_class('chat-steps')
+        head.set_halign(Gtk.Align.START)
+        inner = Gtk.Box(spacing=4)
+        summary = Gtk.Label(label=steps_title(steps), xalign=0)
+        inner.pack_start(summary, False, False, 0)
+        closed, opened = icon_image('chevron-right', 14, self), icon_image('chevron-down', 14, self)
+        for icon in (closed, opened):
+            icon.set_no_show_all(True)
+            inner.pack_start(icon, False, False, 0)
+        head.add(inner)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        body.set_no_show_all(True)
+        body.get_style_context().add_class('chat-steps-body')
+        for number, step in enumerate(steps):
+            body.pack_start(self.step_item(index, number, step), False, False, 0)
+
+        def show(visible):
+            body.set_visible(visible)
+            opened.set_visible(visible)
+            closed.set_visible(not visible)
+
+        def toggle(_):
+            visible = not body.get_visible()
+            show(visible)
+            self.opened.add(index) if visible else self.opened.discard(index)
+        head.connect('clicked', toggle)
+        box.pack_start(head, False, False, 0)
+        box.pack_start(body, False, False, 0)
+        box.show_all()
+        show(index in self.opened)
+        return box
+
+    def step_item(self, index, number, step):
+        text, result, error, call = step
+        item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        item.get_style_context().add_class('chat-step-item')
+        head = Gtk.Button()
+        head.get_style_context().add_class('chat-step-head')
+        inner = Gtk.Box(spacing=4)
+        title = Gtk.Label(label=step_title(step), xalign=0)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.set_max_width_chars(90)
+        inner.pack_start(title, False, False, 0)
+        closed, opened = icon_image('chevron-right', 14, self), icon_image('chevron-down', 14, self)
+        for icon in (closed, opened):
+            icon.set_no_show_all(True)
+            inner.pack_start(icon, False, False, 0)
+        head.add(inner)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        body.set_no_show_all(True)
+        shell = step_group(step) is STEP_SHELL
+        detail = (call or {}).get('detail') or ''
+        if detail and (shell or (call or {}).get('title')):  # A tool with no description already names its target in the title.
+            rows = detail.split('\n')
+            detail = '\n'.join(rows[:STEP_LINES]) + ('\n\u2026' if len(rows) > STEP_LINES else '')
+            prompt = f'<span foreground="{tone("#71717a")}">$ </span>' if shell else ''
+            command = Gtk.Label(xalign=0)
+            command.set_markup(prompt + (shell_markup(detail) if shell else GLib.markup_escape_text(detail)))
+            command.set_line_wrap(True)
+            command.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            command.set_selectable(True)
+            command.get_style_context().add_class('chat-step-cmd')
+            body.pack_start(command, False, False, 0)
+        if result:  # What the tool printed, as the CLI shows under the call (errors in the error color).
+            rows = result.split('\n')
+            shown = '\n'.join(rows[:TOOL_RESULT_LINES]) + (f'\n\u2026 +{len(rows) - TOOL_RESULT_LINES} lines' if len(rows) > TOOL_RESULT_LINES else '')
+            out = Gtk.Label(label=shown, xalign=0)
+            out.set_line_wrap(True)
+            out.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            out.set_selectable(True)
+            out.get_style_context().add_class('chat-step-out')
+            if error:
+                out.get_style_context().add_class('del')
+            body.pack_start(out, False, False, 0)
+        has_body = bool(body.get_children())
+
+        def show(visible):
+            visible = visible and has_body
+            body.set_visible(visible)
+            opened.set_visible(visible)
+            closed.set_visible(has_body and not visible)
+
+        def toggle(_):
+            visible = not body.get_visible()
+            show(visible)
+            self.open_steps[(index, number)] = visible
+        head.connect('clicked', toggle)
+        item.pack_start(head, False, False, 0)
+        item.pack_start(body, False, False, 0)
+        item.show_all()
+        for widget in body.get_children():
+            widget.show()
+        show(self.open_steps.get((index, number), number == 0))
+        return item
+
+    # What the CLI is doing or asking.
+    def working(self):
+        """Whether the CLI is in a turn. Where the prompt hook runs, its marker (cli/prompts/<term id>, written when a
+        prompt goes in) says a turn began and the Stop marker says it ended; typing is no proof of a turn (a restored
+        tab with a keystroke in it showed Working... while idle, user 2026-12-17). A message just sent from here counts
+        for a few seconds, until the hook's marker follows."""
+        term = self.term
+        now = time.time()
+        sent = getattr(term, 'bridge_sent_at', None) or 0
+        ended = max(getattr(term, 'turn_end_at', None) or 0, getattr(term, 'stopped_at', None) or 0)
+        if ChromeBridge.reports_prompts(term):
+            try:
+                started = (cli_dir() / 'prompts' / term.term_id).stat().st_mtime
+            except OSError:
+                started = 0
+            if sent and now - sent < CHAT_SENT_GRACE:
+                started = max(started, sent)
+        else:
+            started = max(sent, getattr(term, 'input_at', None) or 0)
+        if not started or ended >= started or now - started > 1800:
+            return False
+        return now - (getattr(term, 'output_at', 0) or 0) < CHAT_WORKING or now - started < CHAT_SENT_GRACE
+
+    def elapsed(self):
+        """How long the running turn has taken, from its prompt marker or the message sent here."""
+        term = self.term
+        started = getattr(term, 'bridge_sent_at', None) or 0
+        try:
+            started = max(started, (cli_dir() / 'prompts' / term.term_id).stat().st_mtime)
+        except OSError:
+            pass
+        seconds = int(time.time() - started) if started else 0
+        return '' if seconds < 3 else f'{seconds}s' if seconds < 60 else f'{seconds // 60}m {seconds % 60:02d}s'
+
+    def alert(self):
+        term = self.term
+        if term.deferred or not term.ready:
+            return None
+        changed = getattr(term, 'output_at', 0)
+        if self.alert_cache[0] != changed:
+            self.alert_cache = (changed, screen_alert(PhoneBridge.lines(term, 40)))
+        return self.alert_cache[1] or hook_alert(term)
+
+    def update_footer(self):
+        term = self.term
+        if not term.deferred and term.ready:
+            self.update_model()
+        if self.note and time.time() > self.note[1]:
+            self.note = None
+        alert = self.alert()
+        asking = bool(alert and alert['type'] in ('choice', 'password'))
+        if self.note:
+            text, working = self.note[0], False
+        elif term.deferred:
+            text, working = 'This session is paused. Your next message starts it again.', False
+        elif not term.ready:
+            text, working = 'Starting…', False
+        else:
+            working = self.working() and not asking  # Waiting for the user's answer is not working.
+            text = f'Working… {self.elapsed()}' if working else ''
+        self.status.set_text(text)
+        self.status_row.set_visible(bool(text))
+        self.status.set_visible(bool(text))
+        self.spinner.set_visible(working)
+        self.spinner.start() if working else self.spinner.stop()
+        self.running = working
+        self.update_send()
+        context = self.status.get_style_context()
+        context.add_class('working') if working else context.remove_class('working')
+        follow = self.at_end()
+        self.update_ask(alert)
+        if follow:
+            self.scroll_end()  # The question takes room from the conversation: keep its last message in view.
+
+    CHECKBOX = re.compile(r'^\[(.)\]\s*(.*)$', re.S)
+    STEP_MARK = '[☐☒✔✓✅]'
+
+    @classmethod
+    def question_steps(cls, line):
+        """The step header of a multi-question screen ("Ask Direction ✓ Pain points ✓ Submit") as [(name, done)], or None."""
+        text = re.sub(r'[←→↑↓]', ' ', line).strip()
+        if not text.lower().endswith('submit') or '?' in text:
+            return None
+        if not re.search(cls.STEP_MARK, text):  # A fresh question marks no step yet: names apart by two or more spaces.
+            names = [re.sub(r'^Ask$', '', part.strip()) for part in re.split(r'\s{2,}', text)]
+            names = [name for name in names if name]
+            return [(name, False) for name in names] if len(names) >= 2 and len(text) < 120 else None
+        if re.match(cls.STEP_MARK, text):
+            found = [(name.strip(), mark in '☒✔✓✅') for mark, name in re.findall(f'({cls.STEP_MARK})\\s*([^☐☒✔✓✅]+)', text)]
+        else:
+            found = [(re.sub(r'^Ask\s+', '', name.strip()), bool(mark) and mark in '☒✔✓✅') for name, mark in re.findall(f'([^☐☒✔✓✅]+?)\\s*({cls.STEP_MARK}|$)', text) if name.strip()]
+        return found or None
+
+    def option_button(self, alert, index, choice):
+        option = Gtk.Button()
+        option.get_style_context().add_class('chat-option')
+        row = Gtk.Box(spacing=10)
+        label_text = choice['label']
+        box = self.CHECKBOX.match(label_text)
+        if box:
+            label_text = box.group(2)
+            tick = Gtk.Box()
+            tick.set_valign(Gtk.Align.CENTER)
+            tick.get_style_context().add_class('chat-check')
+            if box.group(1) in '✔✓xX':
+                tick.get_style_context().add_class('on')
+                tick.pack_start(icon_image('check', 12, self, color='#18181c'), True, True, 0)
+            row.pack_start(tick, False, False, 0)
+        title = Gtk.Label(label=label_text, xalign=0)
+        row.pack_start(title, False, False, 0)
+        if choice.get('detail'):
+            more = label(choice['detail'], 'muted')
+            more.set_ellipsize(Pango.EllipsizeMode.END)
+            more.set_xalign(0)
+            more.set_hexpand(True)
+            row.pack_start(more, True, True, 0)
+        else:
+            title.set_hexpand(True)
+        if choice.get('number'):
+            key = Gtk.Label(label=str(choice['number']))
+            key.get_style_context().add_class('chat-key')
+            row.pack_end(key, False, False, 0)
+        option.add(row)
+        option.connect('clicked', self.choose, alert['key'], index)
+        return option
+
+    def update_ask(self, alert):
+        key = alert['key'] if alert and alert['type'] in ('choice', 'password') else None
+        if key == self.ask_key:
+            return
+        self.ask_key = key
+        self.ask_sig = choice_signature(alert) if key and alert['type'] == 'choice' else None
+        for box in (self.ask, self.modal_steps, self.modal_context, self.modal_foot):
+            g_clear(box)
+        if key is None:
+            self.modal.set_visible(False)
+            return
+        steps = None
+        if alert['type'] == 'password':
+            self.modal_title.set_text(alert.get('prompt') or 'The terminal asks for a password.')
+            self.ask.pack_start(label('Passwords are never sent from here. Type it in the CLI view.', 'muted'), False, False, 0)
+            self.modal_foot.pack_end(button('Open CLI view', lambda _: self.window().set_chat_view(False), 'outline'), False, False, 0)
+        else:
+            self.modal_title.set_text(alert['question'])
+            lines = list(alert.get('context') or [])
+            for line in lines:
+                steps = steps or self.question_steps(line)
+            if steps:
+                lines = []  # The rest above a question screen is the terminal's own output, not part of the question.
+            for name, done in steps or []:
+                pill = Gtk.Box(spacing=5)
+                pill.get_style_context().add_class('chat-pill')
+                if done:
+                    pill.get_style_context().add_class('done')
+                    pill.pack_start(icon_image('check', 11, self), False, False, 0)
+                pill.pack_start(Gtk.Label(label=name), False, False, 0)
+                self.modal_steps.pack_start(pill, False, False, 0)
+            for line in lines[-3:]:
+                detail = label(line, 'chat-ask-detail')
+                detail.set_xalign(0)
+                detail.set_ellipsize(Pango.EllipsizeMode.END)
+                self.modal_context.pack_start(detail, False, False, 0)
+            for index, choice in enumerate(alert['choices']):
+                self.ask.pack_start(self.option_button(alert, index, choice), False, False, 0)
+            if steps:
+                self.modal_foot.pack_start(button('Cancel', lambda _: self.press('esc', key), 'outline'), False, False, 0)
+                self.modal_foot.pack_end(button('Next', lambda _: self.press('right', key), 'accent'), False, False, 0)
+        for part in self.modal.get_children():
+            part.show_all()  # The card is no_show_all: its parts were never shown.
+        self.modal_foot.set_visible(bool(self.modal_foot.get_children()))
+        self.modal_steps.set_visible(bool(steps))
+        self.modal_context.set_visible(bool(self.modal_context.get_children()))
+        self.modal.set_visible(True)
+        self.scroll_end()
+
+    def press(self, name, key):
+        """A button of the question's own footer (Next is Tab, Cancel is Esc), while that same prompt still shows."""
+        alert = screen_alert(PhoneBridge.lines(self.term, 40))
+        if not alert or alert['key'] != key:
+            self.flash('That prompt is no longer showing.')
+            return
+        self.term.feed_child(PHONE_KEYS[name])
+        GLib.timeout_add(700, lambda: self.refresh() and False)
+
+    def choose(self, _, key, index):
+        result = PhoneBridge.answer_choice(self.term, key, index)
+        if result.get('error'):
+            self.flash(result['error'])
+        elif self.ask_sig:
+            GLib.timeout_add(CHOICE_RECHECK, self.recheck_choice, self.ask_sig, index, CHOICE_TRIES)
+        GLib.timeout_add(700, lambda: self.refresh() and False)
+
+    def recheck_choice(self, sig, index, tries):
+        """Claude Code drops the keys that reach a dialog it has just drawn (the user had to click twice): while the same
+        question and options still show, press the option's keys again. The prompt is known by its question and options,
+        not by its key: a redraw clears the text above it, which the key hashes."""
+        term = self.term
+        if term.page.get_parent() is None or term.deferred or not term.ready:
+            return False
+        alert = screen_alert(PhoneBridge.lines(term, 40))
+        if not alert or alert['type'] != 'choice' or choice_signature(alert) != sig:
+            return False
+        if not PhoneBridge.answer_choice(term, alert['key'], index).get('ok'):
+            return False
+        if tries > 1:
+            GLib.timeout_add(CHOICE_RECHECK, self.recheck_choice, sig, index, tries - 1)
+        GLib.timeout_add(700, lambda: self.refresh() and False)
+        return False
+
+
 class Workspace(Gtk.Stack):
     """One imported project: its own notebook of terminals, all rooted in the project directory."""
 
@@ -4327,6 +10424,7 @@ class Workspace(Gtk.Stack):
         self.saved = clean_sessions(project.pop('sessions', None))  # Restored when the workspace is first shown.
         self.pending_gateway_sessions = []  # Failed gateway restores must never disappear from persistence.
         self.started = False
+        self.restoring = False
         self.screen = None
         self.screens = {}
         self.explorer = None
@@ -4361,6 +10459,8 @@ class Workspace(Gtk.Stack):
         bar.pack_start(scroller, True, True, 0)
         self.actions.set_valign(Gtk.Align.CENTER)
         tabs_row.pack_start(self.actions, False, False, 0)
+        bar.show_all()
+        bar.set_no_show_all(True)  # refresh_strip() decides: no tab row for Agents and Terminals.
         self.group_empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
         self.content = Gtk.Stack()
         self.content.add_named(self.tabs, 'pages')
@@ -4379,15 +10479,16 @@ class Workspace(Gtk.Stack):
         self.inner.add_named(self.tabs_area, 'tabs')
         self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         self.paned.pack2(self.inner, True, False)
-        # The left panel belongs to the group shown: the Explorer tree for Explorer, the sessions list for Agents, the notes list
-        # for Notes, none for Terminals.
+        # The left panel belongs to the group shown: the Explorer tree for Explorer, the notes list for Notes, none for Agents
+        # (the sidebar lists the sessions) or Terminals.
         self.side = Gtk.Stack()
         self.side.set_no_show_all(True)
         self.paned.pack1(self.side, False, False)
-        self.sessions = None
-        self.sessions_open = True
+        self.titles_loaded_at = 0
         self.notes_panel = None
         self.notes_open = True
+        self.api_panel = None
+        self.api_open = True
         self.side_placed = False
         self.paned.connect('notify::position', lambda p, _: self.side.get_visible() and self.project.__setitem__('explorer_width', p.get_position()))
         self.add_named(self.paned, 'main')
@@ -4403,7 +10504,7 @@ class Workspace(Gtk.Stack):
             empty.pack_start(hint, False, False, 0)
             row = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
             row.pack_start(button('New terminal', lambda _: self.new_session('shell'), 'accent'), False, False, 0)
-            row.pack_start(button('Open Agent view', lambda _: window.set_mode('agents'), 'outline'), False, False, 0)
+            row.pack_start(button('Open Home', lambda _: window.project_list.select_row(window.scratch.row), 'outline'), False, False, 0)
             empty.pack_start(row, False, False, 8)
             keys = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
             for part in ('Ctrl', 'Shift', 'T'):
@@ -4415,8 +10516,11 @@ class Workspace(Gtk.Stack):
             self.inner.set_visible_child_name('empty')
             self.set_visible_child_name('main')
             return
-        empty.pack_start(label('No sessions open' if scratch else 'No sessions in this project', 'empty-title'), False, False, 0)
-        empty.pack_start(label(f'Sessions start in {display_path(project["path"])}' + (' — no project needed' if scratch else ''), 'muted'), False, False, 0)
+        for text, style in (('No sessions open' if scratch else 'No sessions in this project', 'empty-title'),
+                            (f'Sessions start in {display_path(project["path"])}' + (' — no project needed' if scratch else ''), 'muted')):
+            line = label(text, style)
+            line.set_xalign(0.5)
+            empty.pack_start(line, False, False, 0)
         row = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
         for kind in AGENTS:
             row.pack_start(button(f'Start {AGENTS[kind]["label"]}', lambda _, k=kind: self.new_session(k),
@@ -4424,7 +10528,9 @@ class Workspace(Gtk.Stack):
         empty.pack_start(row, False, False, 8)
         if scratch:
             empty.pack_start(button('Import project…', lambda _: window.import_project(), 'outline'), False, False, 0)
-        empty.pack_start(button('Open the Explorer', lambda _: self.toggle_explorer(True), 'outline'), False, False, 0)
+        explorer = button('Open the Explorer', lambda _: self.toggle_explorer(True), 'outline')
+        explorer.set_halign(Gtk.Align.CENTER)
+        empty.pack_start(explorer, False, False, 0)
         self.inner.add_named(empty, 'empty')
         self.show_all()
         self.inner.set_visible_child_name('empty')
@@ -4492,10 +10598,9 @@ class Workspace(Gtk.Stack):
         """Refresh each tab's pill (running command, else branch) and the context bar for the current tab."""
         if self.window.closing or self.tabs_area.get_parent() is None:
             return False
-        if self.window.mode == 'terminal':
-            for term in self.terminals():
-                self.update_tab_context(term)
-            self.show_context()
+        for term in self.terminals():
+            self.update_tab_context(term)
+        self.show_context()
         return True
 
     def update_tab_context(self, term):
@@ -4519,7 +10624,7 @@ class Workspace(Gtk.Stack):
         folder, branch, command = getattr(term, 'context', None) or term_context(term)
         parts = display_path(folder).split('/')
         crumbs = [GLib.markup_escape_text(part or '/') for part in parts]
-        markup = f'<span foreground="{tone("#626476")}">  ›  </span>'.join(crumbs[:-1] + [f'<span foreground="{tone("#f0eaf5")}" weight="bold">{crumbs[-1]}</span>'])
+        markup = f'<span foreground="{tone("#52525b")}">  ›  </span>'.join(crumbs[:-1] + [f'<span foreground="{tone("#fafafa")}" weight="bold">{crumbs[-1]}</span>'])
         if self.crumb_label.get_label() != markup:
             self.crumb_label.set_markup(markup)
         self.branch_label.set_text(branch or '')
@@ -4527,7 +10632,7 @@ class Workspace(Gtk.Stack):
         self.run_chip.set_text(f'● running  {command}' if command else '')
         self.run_chip.set_visible(bool(command))
         self.size_label.set_text(f'{term.get_column_count()} × {term.get_row_count()}')
-        if self.window.mode == 'terminal':
+        if self.window.current_workspace() is self:
             self.window.set_header(subtitle=display_path(folder))
 
     def mark_activity(self, term):
@@ -4637,14 +10742,15 @@ class Workspace(Gtk.Stack):
         self.menu.add(box)
         return self.menu
 
-    # Git screens (Git Flow, GitKraken) replace the terminals in this workspace until closed; sessions keep running.
+    # Screens (Changes, Agent Rules, Skills, AI Gateway, Phone) replace the terminals until closed; sessions keep running.
 
     def show_screen(self, name):
-        """Show a screen (Changes, GitKraken, Skills), or the terminals again when name is None."""
+        """Show a screen (Changes, Skills, AI Gateway), or the terminals again when name is None."""
         if self.plain and name:
             return
         if name and name not in self.screens:
-            self.screens[name] = {'agent-tools': AgentToolsScreen, 'changes': ChangesScreen, 'gateway': GatewayScreen}.get(name, GitScreen)(self, name)
+            self.screens[name] = {'agent-tools': AgentToolsScreen, 'agent-rules': AgentRulesScreen,
+                                  'changes': ChangesScreen, 'gateway': GatewayScreen, 'phone': PhoneScreen}[name](self, name)
             self.add_named(self.screens[name], name)
             self.screens[name].show_all()
         self.screen = name
@@ -4657,6 +10763,8 @@ class Workspace(Gtk.Stack):
             self.set_visible_child_name('main')
             self.focus()
         self.window.sync_screen_buttons()
+        if self.window.current_workspace() is self:
+            self.window.sync_group_buttons(self)
 
     def view_name(self):
         """What the workspace shows: a screen name, 'tabs', or 'empty'."""
@@ -4683,23 +10791,23 @@ class Workspace(Gtk.Stack):
             self.window.persist()
 
     def wanted_side(self):
-        """The left panel that goes with the group on screen: the Explorer tree, the sessions list, the notes list, or None."""
-        return {'files': 'explorer' if self.explorer_open else None, 'agents': 'sessions' if self.sessions_open else None,
-                'notes': 'notes' if self.notes_open else None}.get(self.strip_group)
+        """The left panel that goes with the group on screen: the Explorer tree, the notes list, or None."""
+        return {'files': 'explorer' if self.explorer_open else None, 'notes': 'notes' if self.notes_open else None,
+                'api': 'api' if self.api_open else None}.get(self.strip_group)
 
     def update_side(self):
         """Show the left panel that goes with the group on screen, or none."""
         if self.plain:
             return
         want = self.wanted_side()
-        if want == 'sessions' and self.sessions is None:
-            self.sessions = SessionsPanel(self)
-            self.side.add_named(self.sessions, 'sessions')
-            self.sessions.show_all()
         if want == 'notes' and self.notes_panel is None:
             self.notes_panel = NotesPanel(self)
             self.side.add_named(self.notes_panel, 'notes')
             self.notes_panel.show_all()
+        if want == 'api' and self.api_panel is None:
+            self.api_panel = ApiPanel(self)
+            self.side.add_named(self.api_panel, 'api')
+            self.api_panel.show_all()
         if want is None:
             self.side.hide()
             return
@@ -4708,16 +10816,27 @@ class Workspace(Gtk.Stack):
         if not self.side_placed:
             self.side_placed = True
             self.paned.set_position(self.project.get('explorer_width', 260))
-        if want == 'sessions':
-            self.sessions.render()
-            self.sessions.reload()
-        elif want == 'notes':
+        if want == 'notes':
             self.notes_panel.render()
+        elif want == 'api':
+            self.api_panel.render()
 
-    def toggle_sessions(self):
-        self.sessions_open = not self.sessions_open
-        self.update_side()
-        self.refresh_strip()  # With the list open the strip holds only the active tab; without it, every agent tab.
+    def load_titles(self, force=False):
+        """Read this folder's Claude, Codex and Gemini conversations in the background (at most every 20s unless forced) to name open tabs."""
+        if not force and time.time() - self.titles_loaded_at < 20:
+            return
+        self.titles_loaded_at = time.time()
+        project = self.project['path']
+        in_background(lambda: agent_history(project), lambda items, error: error is None and self.apply_titles(items))
+
+    def apply_titles(self, items):
+        """Use the CLI's conversation name for open tabs whose terminal still shows a generic folder title."""
+        names = {(item['kind'], item['id']): item['title'] for item in items}
+        for term in self.terminals():
+            title = names.get((term.kind, term.session.get('id')))
+            if title and title != getattr(term, 'auto_title', None):
+                term.auto_title = title
+                term.retitle()
 
     def toggle_notes(self):
         self.notes_open = not self.notes_open
@@ -4740,20 +10859,37 @@ class Workspace(Gtk.Stack):
     def editors(self):
         return [p for p in (self.tabs.get_nth_page(i) for i in range(self.tabs.get_n_pages())) if isinstance(p, Editor)]
 
+    def file_pages(self):
+        return [p for p in (self.tabs.get_nth_page(i) for i in range(self.tabs.get_n_pages()))
+                if isinstance(p, (Editor, ImageViewer, PdfViewer))]
+
     def editor(self):
         page = self.tabs.get_nth_page(self.tabs.get_current_page())
         return page if isinstance(page, Editor) else None
 
     def open_file(self, path, focus=True):
         path = os.path.abspath(path)
-        for editor in self.editors():
-            if editor.path == path:
+        for page in self.file_pages():
+            if page.path == path:
                 if focus:
-                    self.tabs.set_current_page(self.tabs.page_num(editor))
-                    editor.view.grab_focus()
-                return editor
-        editor = Editor(self, path)
-        if editor.error:
+                    self.tabs.set_current_page(self.tabs.page_num(page))
+                    if isinstance(page, Editor):
+                        page.view.grab_focus()
+                return page
+        image_info = GdkPixbuf.Pixbuf.get_file_info(path)
+        if is_pdf(path):
+            editor = PdfViewer(self, path)
+            if editor.error:
+                self.window.message(f'Cannot view {display_path(path)}: {editor.error}.')
+                return None
+        elif image_info[0] is not None:
+            editor = ImageViewer(self, path)
+            if editor.error:
+                self.window.message(f'Cannot view {display_path(path)}: {editor.error}.')
+                return None
+        else:
+            editor = Editor(self, path)
+        if isinstance(editor, Editor) and editor.error:
             self.window.message(f'Cannot open {display_path(path)} in the editor: {editor.error}.')
             return None
         if self.screen:
@@ -4764,13 +10900,25 @@ class Workspace(Gtk.Stack):
         editor.title.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
         editor.title.get_style_context().add_class('tab-title')
         tab.pack_start(editor.title, True, True, 0)
-        tab.pack_end(button('×', lambda _: self.close_editor(editor)), False, False, 0)
-        self.add_page(editor, tab, display_path(path), lambda e: e.button == 2 and self.close_editor(editor))
-        editor.notice.set_reveal_child(False)
+        tab.pack_end(button('×', lambda _: self.close_file_page(editor)), False, False, 0)
+        self.add_page(editor, tab, display_path(path), lambda e: e.button == 2 and self.close_file_page(editor))
+        if isinstance(editor, Editor):
+            editor.notice.set_reveal_child(False)
         if focus:
             self.tabs.set_current_page(self.tabs.page_num(editor))
-            editor.view.grab_focus()
+            if isinstance(editor, Editor):
+                editor.view.grab_focus()
         return editor
+
+    def close_file_page(self, page):
+        if isinstance(page, Editor):
+            return self.close_editor(page)
+        index = self.tabs.page_num(page)
+        if index >= 0:
+            self.tabs.remove_page(index)
+        page.handle.destroy()
+        page.destroy()
+        return True
 
     def close_editor(self, editor):
         """Close a file tab, asking first when it has unsaved changes. False if the user cancelled."""
@@ -4790,8 +10938,12 @@ class Workspace(Gtk.Stack):
         editor, note, term = self.editor(), self.note(), self.terminal()
         if editor:
             self.close_editor(editor)
+        elif isinstance(self.tabs.get_nth_page(self.tabs.get_current_page()), (ImageViewer, PdfViewer)):
+            self.close_file_page(self.tabs.get_nth_page(self.tabs.get_current_page()))
         elif note:
             self.close_note(note)
+        elif self.api_page():
+            self.close_api_page(self.api_page())
         elif term:
             self.close_session(term)
 
@@ -4799,9 +10951,14 @@ class Workspace(Gtk.Stack):
         return [e for e in self.editors() if e.buffer.get_modified()]
 
     def path_moved(self, old, new):
-        for editor in self.editors():
-            if editor.path == old or editor.path.startswith(old + os.sep):
-                editor.moved(new + editor.path[len(old):])
+        for page in self.file_pages():
+            if page.path == old or page.path.startswith(old + os.sep):
+                destination = new + page.path[len(old):]
+                if isinstance(page, Editor):
+                    page.moved(destination)
+                else:
+                    self.close_file_page(page)
+                    self.open_file(destination, focus=False)
 
     # Notes: Markdown files in notes_dir(), one tab each, listed by the Notes group's side panel.
 
@@ -4938,17 +11095,279 @@ class Workspace(Gtk.Stack):
         if self.notes_panel:
             self.notes_panel.render()
 
+    # API: requests and environments in api_dir(), one tab each, listed by the API group's side panel.
+
+    def api_pages(self):
+        return [p for p in self.pages() if isinstance(p, (ApiRequest, ApiEnvironment))]
+
+    def api_page(self):
+        page = self.tabs.get_nth_page(self.tabs.get_current_page())
+        return page if isinstance(page, (ApiRequest, ApiEnvironment)) else None
+
+    def api_variables(self):
+        return api_environment_variables(self.project)
+
+    def api_changed(self):
+        if self.api_panel is not None and self.api_panel.get_visible():
+            self.api_panel.render()
+
+    def toggle_api(self):
+        self.api_open = not self.api_open
+        self.update_side()
+
+    def api_tab(self, page, dot, tooltip, on_press):
+        tab = Gtk.Box(spacing=6)
+        tab.pack_start(label('●', dot), False, False, 0)
+        page.title.set_max_width_chars(28)
+        page.title.set_ellipsize(Pango.EllipsizeMode.END)
+        page.title.get_style_context().add_class('tab-title')
+        tab.pack_start(page.title, True, True, 0)
+        tab.pack_end(button('×', lambda _: self.close_api_page(page)), False, False, 0)
+        self.add_page(page, tab, tooltip, on_press)
+
+    def open_api_request(self, path, focus=True):
+        for page in self.api_pages():
+            if page.path == path:
+                if focus:
+                    self.select_page(page)
+                return page
+        page = ApiRequest(self, path)
+        if page.error:
+            self.window.message(f'Cannot open this request: {page.error}.')
+            return None
+        if self.screen:
+            self.show_screen(None)
+        self.api_tab(page, method_style(page.data['method']), 'API request  ·  double-click to rename', lambda e: self.api_pressed(page, e))
+        if focus:
+            self.select_page(page)
+            page.focus()
+        return page
+
+    def new_api_request(self):
+        """A new request in its own tab; its file is written once something is typed."""
+        if self.plain:
+            return None
+        return self.open_api_request(new_api_path(self.project))
+
+    def open_api_environment(self, name, focus=True):
+        for page in self.api_pages():
+            if page.path == 'env:' + name:
+                if focus:
+                    self.select_page(page)
+                return page
+        page = ApiEnvironment(self, name)
+        if self.screen:
+            self.show_screen(None)
+        self.api_tab(page, 'api-tab', 'API environment  ·  double-click to rename', lambda e: self.api_pressed(page, e))
+        if focus:
+            self.select_page(page)
+        return page
+
+    def new_api_environment(self):
+        data = read_api_environments(self.project)
+        name = self.window.ask_text('New environment', unique_name('Development', data['environments']),
+                                    'Requests take their {{variables}} from the environment in use.', 'Create')
+        name = (name or '').strip()
+        if not name:
+            return
+        if name in data['environments']:
+            self.open_api_environment(name)
+            return
+        data['environments'][name] = []
+        data['active'] = data['active'] or name
+        try:
+            write_api_environments(self.project, data)
+        except OSError as error:
+            self.window.message(f'Could not save the environment:\n{error.strerror or error}')
+            return
+        self.api_environment_switched()
+        self.open_api_environment(name)
+
+    def set_api_environment(self, name):
+        data = read_api_environments(self.project)
+        data['active'] = name if name in data['environments'] else None
+        try:
+            write_api_environments(self.project, data)
+        except OSError as error:
+            self.window.message(f'Could not save the environment in use:\n{error.strerror or error}')
+            return
+        self.api_environment_switched()
+
+    def api_environment_switched(self):
+        for page in self.api_pages():
+            if isinstance(page, ApiRequest):
+                page.update_environment()
+            else:
+                page.update_active()
+        self.api_changed()
+
+    def save_api(self):
+        for page in self.api_pages():
+            page.save()
+
+    def close_api_page(self, page):
+        page.close()
+        index = self.tabs.page_num(page)
+        if index >= 0:
+            self.tabs.remove_page(index)
+        page.handle.destroy()
+        page.destroy()
+        self.api_changed()
+        return True
+
+    def api_pressed(self, page, event):
+        if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == Gdk.BUTTON_PRIMARY:
+            page.name_entry.grab_focus()
+            return True
+        if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 2:
+            return self.close_api_page(page)
+        if event.type == Gdk.EventType.BUTTON_PRESS and event.button == Gdk.BUTTON_SECONDARY:
+            if isinstance(page, ApiEnvironment):
+                return self.environment_row_menu(page.env_name, event, page.handle)
+            return self.api_menu(page.path, event, page.handle)
+        return False
+
+    def popup_menu(self, items, event, widget):
+        menu = Gtk.Menu()
+        for item in items:
+            if item is None:
+                menu.append(Gtk.SeparatorMenuItem())
+                continue
+            entry = Gtk.MenuItem(label=item[0])
+            entry.connect('activate', lambda _, c=item[1]: c())
+            menu.append(entry)
+        menu.show_all()
+        menu.attach_to_widget(widget, None)
+        menu.popup_at_pointer(event)
+        return True
+
+    def api_menu(self, path, event, widget):
+        """Right-click on a request's tab or row: open or rename it, duplicate it, close it, or move it to the trash."""
+        page = next((p for p in self.api_pages() if p.path == path), None)
+        items = [('Rename', lambda: (self.select_page(page), page.name_entry.grab_focus()))] if page else [('Open', lambda: self.open_api_request(path))]
+        items += [('Duplicate', lambda: self.duplicate_api_request(path)), None]
+        if page:
+            items.append(('Close', lambda: self.close_api_page(page)))
+        items.append(('Move to trash', lambda: self.trash_api_request(path)))
+        return self.popup_menu(items, event, widget)
+
+    def environment_row_menu(self, name, event, widget):
+        active = read_api_environments(self.project)['active'] == name
+        items = [('Open', lambda: self.open_api_environment(name)),
+                 ('Stop using' if active else 'Use', lambda: self.set_api_environment(None if active else name)), None,
+                 ('Delete', lambda: self.delete_api_environment(name))]
+        return self.popup_menu(items, event, widget)
+
+    def duplicate_api_request(self, path):
+        page = next((p for p in self.api_pages() if p.path == path), None)
+        if page:
+            page.save()
+        try:
+            data = clean_api_request(json.loads(Path(path).read_text(encoding='utf-8')))
+        except (OSError, ValueError) as error:
+            self.window.message(f'Could not read the request:\n{getattr(error, "strerror", None) or error}')
+            return
+        data['name'] = data['name'] + ' copy'
+        copy = new_api_path(self.project)
+        try:
+            write_private_json(copy, data)
+        except OSError as error:
+            self.window.message(f'Could not save the copy:\n{error.strerror or error}')
+            return
+        self.open_api_request(copy)
+
+    def trash_api_request(self, path):
+        page = next((p for p in self.api_pages() if p.path == path), None)
+        name = page.title.get_text() if page else (API_CACHE.get(path) or (0, {'name': os.path.basename(path)}))[1]['name']
+        if not self.window.confirm(f'Move the request “{name}” to the trash?\n\nYou can restore it from the trash.'):
+            return
+        if page:
+            page.dirty = False  # Don't write it back as it closes.
+            self.close_api_page(page)
+        if os.path.exists(path):
+            try:
+                Gio.File.new_for_path(path).trash(None)
+            except GLib.Error as error:
+                self.window.message(f'Could not move the request to the trash:\n{error.message}')
+        API_CACHE.pop(path, None)
+        self.api_changed()
+
+    def delete_api_environment(self, name):
+        if not self.window.confirm(f'Delete the environment “{name}” and its variables?'):
+            return
+        page = next((p for p in self.api_pages() if p.path == 'env:' + name), None)
+        if page:
+            page.dirty = False
+            self.close_api_page(page)
+        data = read_api_environments(self.project)
+        data['environments'].pop(name, None)
+        if data['active'] == name:
+            data['active'] = None
+        try:
+            write_api_environments(self.project, data)
+        except OSError as error:
+            self.window.message(f'Could not delete the environment:\n{error.strerror or error}')
+        self.api_environment_switched()
+
+    def import_postman(self, path=None):
+        """Bring a Postman export over: a collection's requests (folders kept, its variables as an environment) or an
+        environment. Nothing is overwritten: names that are taken get a number."""
+        if path is None:
+            dialog = Gtk.FileChooserNative(title='Import a Postman collection or environment', transient_for=self.window,
+                                           action=Gtk.FileChooserAction.OPEN, accept_label='Import')
+            json_filter = Gtk.FileFilter()
+            json_filter.set_name('Postman exports (JSON)')
+            json_filter.add_pattern('*.json')
+            dialog.add_filter(json_filter)
+            response = dialog.run()
+            path = dialog.get_filename() if response == Gtk.ResponseType.ACCEPT else None
+            dialog.destroy()
+            if not path:
+                return None
+        try:
+            if os.path.getsize(path) > 100 << 20:
+                raise ValueError('the file is over 100 MB')
+            requests, environments = postman_import(json.loads(Path(path).read_text(encoding='utf-8-sig')))
+        except (OSError, ValueError) as error:
+            self.window.message(f'Could not import {os.path.basename(path)}: {getattr(error, "strerror", None) or error}.')
+            return None
+        data = read_api_environments(self.project)
+        try:
+            for request in requests:
+                write_private_json(new_api_path(self.project), request)
+            for name, values in environments.items():
+                name = unique_name(name, data['environments'])
+                data['environments'][name] = values
+                data['active'] = data['active'] or name
+            if environments:
+                write_api_environments(self.project, data)
+        except OSError as error:
+            self.window.message(f'Could not save what was imported:\n{error.strerror or error}')
+            return None
+        if self.strip_group != 'api':
+            self.show_group('api')
+        if not self.api_open:
+            self.toggle_api()
+        self.api_environment_switched()
+        parts = [f'{len(requests)} request{"s" if len(requests) != 1 else ""}'] if requests or not environments else []
+        parts += [f'{len(environments)} environment{"s" if len(environments) != 1 else ""}'] if environments else []
+        self.window.notify(f'Imported {" and ".join(parts)} from {os.path.basename(path)}', 4)
+        return requests, environments
+
     def view_state(self):
         """Open files and notes, and the Explorer state, saved with the project."""
-        files = [e.path for e in self.editors()] if self.started else self.project.get('files', [])
+        files = [e.path for e in self.file_pages()] if self.started else self.project.get('files', [])
         notes = [p.path for p in self.note_pages()] if self.started else self.project.get('notes', [])
-        return {'files': files, 'notes': notes, 'explorer': self.explorer_open, 'explorer_width': self.project.get('explorer_width', 260)}
+        api = [p.path for p in self.api_pages()] if self.started and 'api' not in HIDDEN_GROUPS else self.project.get('api', [])
+        return {'files': files, 'notes': notes, 'api': api, 'explorer': self.explorer_open, 'explorer_width': self.project.get('explorer_width', 260)}
 
     def page_group(self, page):
-        if isinstance(page, Editor):
+        if isinstance(page, (Editor, ImageViewer, PdfViewer)):
             return 'files'
         if isinstance(page, Note):
             return 'notes'
+        if isinstance(page, (ApiRequest, ApiEnvironment)):
+            return 'api'
         return 'terminals' if page.term.kind == 'shell' else 'agents'
 
     def add_page(self, page, tab, tooltip, on_press):
@@ -4961,6 +11380,7 @@ class Workspace(Gtk.Stack):
         handle = Gtk.EventBox(visible_window=False)
         handle.add(tab)
         handle.set_tooltip_text(tooltip)
+        handle.tip = tooltip  # The sidebar's session row shows it.
         handle.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
         handle.connect('enter-notify-event', lambda *_: tab.set_state_flags(Gtk.StateFlags.PRELIGHT, False))
         handle.connect('leave-notify-event', lambda _, e: e.detail != Gdk.NotifyType.INFERIOR and tab.unset_state_flags(Gtk.StateFlags.PRELIGHT))
@@ -4979,20 +11399,30 @@ class Workspace(Gtk.Stack):
 
     def select_page(self, page):
         self.tabs.set_current_page(self.tabs.page_num(page))
+        self.last_page[self.page_group(page)] = page
+        if getattr(page, 'term', None) and page.term.deferred:
+            self.start_term(page.term)
+        if getattr(page, 'term', None) and not self.restoring:
+            page.term.turn_done = False
+            page.term.active_at = time.time()
+            self.queue_strip()
+            if not self.window.closing:
+                self.window.persist()
         self.focus()
 
     def close_page(self, page):
-        if isinstance(page, Editor):
-            self.close_editor(page)
+        if isinstance(page, (Editor, ImageViewer, PdfViewer)):
+            self.close_file_page(page)
         elif isinstance(page, Note):
             self.close_note(page)
+        elif isinstance(page, (ApiRequest, ApiEnvironment)):
+            self.close_api_page(page)
         else:
             self.close_session(page.term)
 
     def page_switched(self, page):
         if getattr(page, 'term', None):
             page.term.turn_done = False  # Seen now.
-            page.term.active_at = time.time()
             if getattr(page.term, 'activity', False):
                 page.term.activity = False
                 page.tab_dot_label.get_style_context().remove_class('activity')
@@ -5000,10 +11430,11 @@ class Workspace(Gtk.Stack):
                 GLib.idle_add(lambda: (self.update_tab_context(page.term), self.show_context()) and False)
             if self.find_revealer.get_reveal_child():
                 GLib.idle_add(lambda: self.find(backward=True) and False)
-        if isinstance(page, Note):
+        if isinstance(page, (Note, ApiRequest, ApiEnvironment)) and not self.restoring:
             page.active_at = time.time()
         self.active_group = self.strip_group = self.page_group(page)
-        self.last_page[self.active_group] = page
+        if not getattr(page, 'term', None):
+            self.last_page[self.active_group] = page
         self.content.set_visible_child_name('pages')
         self.queue_strip()
 
@@ -5016,6 +11447,8 @@ class Workspace(Gtk.Stack):
 
     def show_group(self, name):
         """Switch to a group tab: back to the tab last used there, or an empty page that offers to open one."""
+        if self.screen:
+            self.show_screen(None)
         members = [p for p in self.pages() if self.page_group(p) == name]
         if members:
             page = self.last_page.get(name)
@@ -5034,9 +11467,20 @@ class Workspace(Gtk.Stack):
                       [('Show Explorer' if not self.explorer_open else 'Explorer is open on the left', lambda: self.toggle_explorer(True))]),
             'notes': ('No notes open', 'Write something down, or paste what you copied into a new note. Notes save as you type.',
                       [('New note', self.new_note), ('Paste as note', self.paste_note)] +
-                      ([] if self.notes_open else [('Show notes', self.toggle_notes)]))}[name]
-        self.group_empty.pack_start(label(title, 'empty-title'), False, False, 0)
-        self.group_empty.pack_start(label(hint, 'muted'), False, False, 0)
+                      ([] if self.notes_open else [('Show notes', self.toggle_notes)])),
+            'api': ('No requests open', 'Send HTTP requests here, or import your Postman collections and environments. '
+                    'They are kept with Nocturne\'s settings, never in the project.',
+                    [('New request', self.new_api_request), ('Import from Postman', self.import_postman)] +
+                    ([] if self.api_open else [('Show requests', self.toggle_api)]))}[name]
+        title = label(title, 'empty-title')
+        title.set_xalign(0.5)
+        self.group_empty.pack_start(title, False, False, 0)
+        hint = label(hint, 'muted')
+        hint.set_line_wrap(True)  # A long hint wraps: the stack is as wide as its widest page, shown or not.
+        hint.set_max_width_chars(90)
+        hint.set_justify(Gtk.Justification.CENTER)
+        hint.set_xalign(0.5)
+        self.group_empty.pack_start(hint, False, False, 0)
         row = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
         for i, (text, callback) in enumerate(actions):
             row.pack_start(button(text, lambda _, c=callback: c(), 'accent' if i == 0 else 'outline'), False, False, 0)
@@ -5072,17 +11516,19 @@ class Workspace(Gtk.Stack):
         showing_group = self.content.get_visible_child_name() == 'pages' and current is not None
         # Terminal view: every shell. Agent view: only the tabs of the group picked in the header (Explorer, Agents or Terminals).
         shown = pages if self.plain else [p for p in pages if self.page_group(p) == self.strip_group]
-        if not self.plain and self.strip_group == 'agents' and self.sessions_open:
-            shown = [p for p in shown if p is current]  # The sessions list does the switching; the strip shows just the active one.
+        if not self.plain and self.strip_group == 'agents' and self.window.current_workspace() is self:
+            self.load_titles()  # Open tabs take their conversation names; throttled to every 20s.
         if not self.plain:
-            self.actions.set_visible(self.strip_group not in ('files', 'notes'))  # Files and notes open from their lists; + is for new sessions.
+            self.actions.set_visible(False)  # + is in the channel header; files and notes open from their lists.
+            # The sidebar lists sessions (no tab row for them), and a group with nothing open has no empty strip.
+            self.sub_row.set_visible(bool(shown) and self.strip_group not in ('agents', 'terminals'))
             visible_side = self.side.get_visible_child_name() if self.side.get_visible() else None
             if visible_side != self.wanted_side():
                 self.update_side()
-            elif visible_side == 'sessions':
-                self.sessions.render()
             elif visible_side == 'notes':
                 self.notes_panel.render()
+            elif visible_side == 'api':
+                self.api_panel.render()
             if self.window.current_workspace() is self:
                 self.window.sync_group_buttons(self)
         # Only move tab widgets when the visible set changes: re-parenting them would break double-click and an inline rename.
@@ -5102,22 +11548,45 @@ class Workspace(Gtk.Stack):
         self.strip.show_all()
         return False
 
-    def start(self):
+    def start(self, focus=True):
+        """Restore the saved tabs (deferred) the first time the project is shown. focus=False only restores them, for the
+        paired phone: nothing starts and the keyboard focus stays where it is."""
         if not self.started:
             self.started = True
-            for record in self.saved or [{'kind': k, 'name': None, 'id': None} for k in self.defaults]:
-                if self.new_session(record['kind'], focus=False, record=record) is None and record.get('gateway'):
-                    self.pending_gateway_sessions.append(record)
-            for path in self.project.get('files') or []:
-                if isinstance(path, str) and os.path.isfile(path):
-                    self.open_file(path, focus=False)
-            for path in self.project.get('notes') or []:
-                if isinstance(path, str) and os.path.isfile(path):
-                    self.open_note(path, focus=False)
-            if self.project.get('explorer'):
-                self.toggle_explorer(True)
-            self.tabs.set_current_page(0)
-        self.focus()
+            self.restoring = True
+            try:
+                for record in self.saved or [{'kind': k, 'name': None, 'id': None} for k in self.defaults]:
+                    if self.new_session(record['kind'], focus=False, record=record,
+                                        deferred=True) is None and record.get('gateway'):  # Only the shown tab starts.
+                        self.pending_gateway_sessions.append(record)
+                for path in self.project.get('files') or []:
+                    if isinstance(path, str) and os.path.isfile(path):
+                        self.open_file(path, focus=False)
+                for path in self.project.get('notes') or []:
+                    if isinstance(path, str) and os.path.isfile(path):
+                        self.open_note(path, focus=False)
+                saved = [] if 'api' in HIDDEN_GROUPS else self.project.get('api') or []
+                environments = read_api_environments(self.project)['environments'] if saved else {}
+                for path in saved:
+                    if isinstance(path, str) and path.startswith('env:') and path[4:] in environments:
+                        self.open_api_environment(path[4:], focus=False)
+                    elif isinstance(path, str) and os.path.isfile(path):
+                        self.open_api_request(path, focus=False)
+                if self.project.get('explorer'):
+                    self.toggle_explorer(True)
+                terms = self.terminals()
+                page = max(terms, key=lambda term: term.active_at).page if terms else self.tabs.get_nth_page(0)
+                if page:
+                    self.tabs.set_current_page(self.tabs.page_num(page))
+                    self.last_page[self.page_group(page)] = page
+            finally:
+                self.restoring = False
+            if focus and page and getattr(page, 'term', None) and page.term.deferred:
+                self.start_term(page.term)
+        elif focus and self.terminal() and self.terminal().deferred:
+            self.start_term(self.terminal())  # Its shown tab was paused while the project was in the background.
+        if focus:
+            self.focus()
 
     def focus(self):
         editor, note, term = self.editor(), self.note(), self.terminal()
@@ -5125,6 +11594,8 @@ class Workspace(Gtk.Stack):
             editor.view.grab_focus()
         elif note:
             note.focus()
+        elif self.api_page():
+            self.api_page().focus()
         elif term:
             term.grab_focus()
 
@@ -5140,7 +11611,16 @@ class Workspace(Gtk.Stack):
         if self.plain:
             return []
         # Git tabs are one-off runs; they are not restored.
-        return ([t.session for t in self.terminals() if not t.transient] + self.pending_gateway_sessions) if self.started else self.saved
+        if not self.started:
+            return self.saved
+        records = []
+        for term in self.terminals():
+            if term.transient:
+                continue
+            record = dict(term.session)
+            record['active_at'] = term.active_at
+            records.append(record)
+        return records + self.pending_gateway_sessions
 
     def sessions_changed(self):
         if self.tabs_area.get_parent() is not self.inner:
@@ -5148,19 +11628,20 @@ class Workspace(Gtk.Stack):
         self.inner.set_visible_child_name('tabs' if self.tabs.get_n_pages() else 'empty')
         self.queue_strip()
         self.window.update_project_row(self)
-        if self.plain and self.window.mode == 'terminal' and not getattr(self.window, 'notify_timer', None):
-            self.window.update_status()  # The terminal count.
-        if not self.window.closing:
+        if self.window.current_workspace() is self and not getattr(self.window, 'notify_timer', None):
+            self.window.update_status()
+        if not self.restoring and not self.window.closing:
             self.window.persist()
 
-    def new_session(self, kind, focus=True, record=None, command=None, requires=None, style=None, transient=False, cwd=None):
-        path = cwd or self.project['path']
+    def new_session(self, kind, focus=True, record=None, command=None, requires=None, style=None, transient=False, cwd=None,
+                    deferred=False):
+        path = cwd or (record or {}).get('cwd') or self.project['path']
         if not os.path.isdir(path):
             self.window.message(f'Project folder not found:\n{path}')
             return
         if self.plain and kind != 'shell':
             return
-        if kind == 'nocturne':
+        if kind == 'nocturne' and not deferred:
             self.start_agent_gateway()
         gateway = None
         if record and record.get('gateway'):
@@ -5171,20 +11652,23 @@ class Workspace(Gtk.Stack):
                 self.window.message(text) if focus else self.window.notify(text, 15)
                 return
         session = record or {'kind': kind, 'name': None, 'id': None}
-        try:
-            command = command or agent_launch(kind, agent_command(session), gateway)
-        except (OSError, ValueError, TypeError):
-            if not gateway:
-                raise
-            text = 'Unable to prepare this gateway session. Check the Nocturne installation and writable configuration folder.'
-            self.window.message(text) if focus else self.window.notify(text, 15)
-            return
+        if not deferred:
+            try:
+                command = command or agent_launch(kind, agent_command(session), gateway)
+            except (OSError, ValueError, TypeError):
+                if not gateway:
+                    raise
+                text = 'Unable to prepare this gateway session. Check the Nocturne installation and writable configuration folder.'
+                self.window.message(text) if focus else self.window.notify(text, 15)
+                return
         agent = AGENTS[kind]
         self.started = True
         if self.screen and focus:
             self.show_screen(None)  # A new tab (often started from a Git screen) is what the user wants to see.
         term = Vte.Terminal()
         term.ready = False
+        term.deferred = deferred
+        term.launch = (command, requires, gateway)
         term.kind = kind
         term.transient = transient
         term.workspace = self
@@ -5193,8 +11677,8 @@ class Workspace(Gtk.Stack):
         term.spawned_at = time.time()
         term.term_id = uuid.uuid4().hex[:16]  # Names the turn-end marker its hooks leave.
         term.turn_done = False
-        term.active_at = 0 if session.get('id') else term.spawned_at  # A restored conversation is as recent as its transcript.
-        if kind == 'codex' and codex_hooks_trusted() is False:
+        term.active_at = (session.get('active_at') or 0) if self.restoring else term.spawned_at
+        if kind == 'codex' and not deferred and codex_hooks_trusted() is False:
             self.window.notify("Codex hasn't trusted Nocturne's hooks yet: approve them in Codex's /hooks, "
                                'or the guards and impact check stay off.', 15)
         term.set_scrollback_lines(20000)
@@ -5207,10 +11691,17 @@ class Workspace(Gtk.Stack):
         term.set_margin_start(14)
         term.set_margin_top(10)
         term.set_margin_bottom(6)
-        page.pack_start(term, True, True, 0)
-        page.pack_end(Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL, adjustment=term.get_vadjustment()), False, False, 0)
+        stack = Gtk.Overlay()  # The terminal, with an agent's chat view laid over it (the header's Chat / CLI switch).
+        stack.add(term)
+        page.pack_start(stack, True, True, 0)
+        page.scrollbar = Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL, adjustment=term.get_vadjustment())
+        page.pack_end(page.scrollbar, False, False, 0)
         page.term = term
         term.page = page
+        page.chat = None
+        if kind in BRIDGE_KINDS and not transient:
+            page.chat = ChatView(term)
+            stack.add_overlay(page.chat)
         tab = Gtk.Box(spacing=6)
         tab.pack_start(label('●', style or agent['style']), False, False, 0)
         title = label(agent['label'])
@@ -5235,21 +11726,65 @@ class Workspace(Gtk.Stack):
                 title.set_text(term.session['name'])
                 return
             text = (term.get_window_title() or '').strip()
+            if kind == 'gemini' and re.match(r'^\W*(?:Ready|Working|Action Required|Thinking)\b', text):
+                text = ''  # Gemini titles its terminal with its state ("◇  Ready (project)"), which is no name.
             if self.plain:  # Every tab here is a shell, so name it after its folder (or what the running program titles it).
                 title.set_text(shell_title(text, getattr(term, 'live_folder', None) or path))
+                return
+            folder = Path(path).name
+            if getattr(term, 'auto_title', None) and text in ('', folder, agent['label'], f'{agent["label"]} · {folder}'):
+                title.set_text(term.auto_title)
                 return
             title.set_text(text if agent['label'].lower() in text.lower() else f'{agent["label"]} · {text}' if text else agent['label'])
         term.retitle = retitle
         retitle()
         term.connect('window-title-changed', retitle)
-        term.connect('child-exited', lambda t, status: self.remove_session(t))
+        term.connect('child-exited', lambda t, status: self.session_exited(t))
+        if not transient:  # What agent_idle() and shell_idle() read.
+            term.connect('commit', lambda t, text, _size: note_input(t, text))
+            term.connect('contents-changed', lambda t: setattr(t, 'output_at', time.time()))
         # Handle right-click before VTE, so it works even when an agent TUI has mouse tracking on.
         term.connect('button-press-event', self.window.terminal_menu)
+        self.window.apply_chat_view(term)
         if focus:
-            self.tabs.set_current_page(self.tabs.page_num(page))
+            self.select_page(page)
+        if not deferred:
+            self.start_term(term)
+        if focus:
+            term.grab_focus()
+        return term
+
+    def start_term(self, term):
+        """Resume a restored agent when its tab is opened; saved tabs alone use no CLI process."""
+        if not term.deferred and term.launch is None:
+            return
+        command, requires, gateway = term.launch
+        if term.deferred:
+            if term.kind == 'nocturne':
+                self.start_agent_gateway()
+            try:
+                command = command or agent_launch(term.kind, agent_command(term.session), gateway)
+            except (OSError, ValueError, TypeError) as error:
+                term.feed(f'Unable to resume session: {error}\r\n'.encode())
+                return
+            if term.kind == 'codex' and codex_hooks_trusted() is False:
+                self.window.notify("Codex hasn't trusted Nocturne's hooks yet: approve them in Codex's /hooks, "
+                                   'or the guards and impact check stay off.', 15)
+        if getattr(term, 'slept', False):
+            term.slept = False
+            term.reset(True, True)
+            term.spawned_at = time.time()
+        term.deferred = False
+        term.launch = None
+        term.relaunch = (requires, gateway)
+        path = term.cwd
         env = dict(os.environ, TERM='xterm-256color', COLORTERM='truecolor', PWD=path, **agent_env(term.term_id))
+        if term.kind == 'claude':
+            env.update(CLAUDE_CLASSIC)
+            for name, value in CLAUDE_SAVING.items():
+                env.setdefault(name, value)
         if gateway:
-            env.update(gateway_environment(kind, *gateway))
+            env.update(gateway_environment(term.kind, *gateway))
         if not self.scratch:
             env.update(NOCTURNE_PROJECT=path, NOCTURNE_PROJECT_NAME=self.project['name'])
         term.spawn_async(
@@ -5265,9 +11800,6 @@ class Workspace(Gtk.Stack):
             callback=lambda _t, pid, error, *_: self.spawned(term, pid, error),
             user_data=None,
         )
-        if focus:
-            term.grab_focus()
-        return term
 
     def start_agent_gateway(self):
         """Explicitly opening the native agent starts its local service in a visible, transient shell tab."""
@@ -5295,6 +11827,7 @@ class Workspace(Gtk.Stack):
         else:
             term.ready = True
             term.pid = pid
+            contain_session(pid)
 
     def tab_clicked(self, term, event):
         if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == Gdk.BUTTON_PRIMARY:
@@ -5371,6 +11904,27 @@ class Workspace(Gtk.Stack):
     def close_session(self, term):
         if self.window.confirm('Close this session? Running processes may be interrupted.'):
             self.remove_session(term)
+
+    def sleep_session(self, term):
+        """Stop an idle tab's processes and keep the tab: opening it resumes the agent's conversation, or starts a new shell."""
+        log('memory', f'pausing an idle {term.kind} session to free memory')
+        term.sleeping = True
+        signal_session(term.pid, signal.SIGHUP)  # What closing its terminal sends.
+
+    def session_exited(self, term):
+        if not getattr(term, 'sleeping', False):
+            self.remove_session(term)
+            return
+        old = term.pid
+        term.sleeping, term.slept, term.deferred, term.ready, term.pid = False, True, True, False, None
+        term.launch = (None, *getattr(term, 'relaunch', (None, None)))
+        term.term_id = uuid.uuid4().hex[:16]  # The old turn marker must not read as a new turn when it resumes.
+        term.input_at = term.turn_end_at = None
+        then = 'resume the conversation' if term.kind in SLEEP_KINDS else 'start a new shell here'
+        term.feed(f'\x1b[0m\r\n\r\n  Paused after {IDLE_SLEEP // 60} minutes idle to free memory. '
+                  f'Open this tab to {then}.\r\n'.encode())
+        GLib.timeout_add_seconds(5, lambda: signal_session(old, signal.SIGTERM) and False)  # Anything that ignored the hangup.
+        self.queue_strip()
 
     def remove_session(self, term):
         index = self.tabs.page_num(term.page)
@@ -5563,7 +12117,25 @@ def find_repos(project, max_depth=3):
 def repo_summary(root):
     changed = git_out(root, 'status', '--porcelain', '-uall') or ''
     branch = (git_out(root, 'rev-parse', '--abbrev-ref', 'HEAD') or 'HEAD').strip()
-    return {'root': root, 'name': os.path.basename(root), 'branch': branch, 'changed': len([l for l in changed.splitlines() if l])}
+    common = (git_out(root, 'rev-parse', '--git-common-dir') or '.git').strip()
+    common = os.path.realpath(os.path.join(root, common))
+    return {'root': root, 'common': common, 'name': os.path.basename(root), 'branch': branch,
+            'changed': len([l for l in changed.splitlines() if l])}
+
+
+def default_checkout(project, repos):
+    """The checkout the Git panel opens on: the repo holding the project, else the first main checkout. Never a linked
+    worktree beside it just because its folder name sorts first (rbt-03-04-frontend hid spndx-frontend)."""
+    return (next((r['root'] for r in repos if project == r['root'] or project.startswith(r['root'] + os.sep)), None) or
+            next((r['root'] for r in repos if os.path.realpath(r['root']) == os.path.dirname(r['common'])), repos[0]['root']))
+
+
+def repo_groups(repos):
+    """Group worktrees by repository so the picker shows only one checkout from each."""
+    groups = {}
+    for repo in repos:
+        groups.setdefault(repo.get('common') or repo['root'], []).append(repo)
+    return groups
 
 
 # Status (git-service status + numstat + untrackedLineStats + readMergeState).
@@ -5827,7 +12399,14 @@ def git_refs(root):
             continue
         name, _, branch = ref.partition('/')
         remote.append({'ref': ref, 'remote': name, 'branch': branch})
-    return {'current': current, 'remotes': [{'name': k, 'url': v} for k, v in remotes.items()], 'local': local, 'remote': remote}
+    worktrees, path = {}, None
+    for line in (git_out(root, 'worktree', 'list', '--porcelain') or '').splitlines():
+        if line.startswith('worktree '):
+            path = os.path.realpath(line[9:])
+        elif line.startswith('branch refs/heads/') and path:
+            worktrees[line[len('branch refs/heads/'):]] = path
+    return {'current': current, 'remotes': [{'name': k, 'url': v} for k, v in remotes.items()],
+            'local': local, 'remote': remote, 'worktrees': worktrees}
 
 
 def remote_branches(root):
@@ -6219,12 +12798,22 @@ def git_blame(root, path, ref=None):
 # Forge: the PR list and PR creation, with the same credential ladder as Atelier's forge-auth: the gh CLI, then a
 # token in the environment, then a token saved here (in the system keyring), then git's own credential helper.
 
+def ssh_hostname(root, host):
+    """Resolve an SSH config alias to the real host used for forge API credentials."""
+    code, out = capture(['ssh', '-G', host], root, timeout=5)
+    match = re.search(r'^hostname\s+(\S+)', out, re.M) if code == 0 else None
+    return match[1].lower() if match else host.lower()
+
+
 def origin_repo(root):
     url = (git_out(root, 'remote', 'get-url', 'origin') or '').strip()
     match = re.match(r'^(?:https?://(?:[^@/]+@)?|ssh://(?:[^@/]+@)?|[^@/]+@)([^/:]+)[:/](.+?)/([^/]+?)(?:\.git)?/?$', url)
     if not match:
         return None
-    return {'host': match[1].lower(), 'owner': match[2], 'name': match[3], 'url': url}
+    ssh = url.startswith('ssh://') or re.match(r'^[^/]+@', url)
+    ssh_host = match[1].lower() if ssh else None
+    host = ssh_hostname(root, ssh_host) if ssh_host else match[1].lower()
+    return {'host': host, 'ssh_host': ssh_host, 'owner': match[2], 'name': match[3], 'url': url}
 
 
 def keyring_tokens(host):
@@ -6293,7 +12882,9 @@ def github_api_root(host):
 def github_request(host, token, method, path, body=None):
     import urllib.request
     import urllib.error
-    request = urllib.request.Request(github_api_root(host) + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+    url = (f'https://api.github.com/graphql' if host in ('github.com', 'www.github.com') else f'https://{host}/api/graphql') \
+        if path == '/graphql' else github_api_root(host) + path
+    request = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None,
                                      headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json',
                                               'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'Nocturne'})
     try:
@@ -6313,7 +12904,7 @@ def checkout_identity(root, remote):
     """The account this checkout pushes as: for an SSH remote, who the server says we are."""
     if remote['url'].startswith(('git@', 'ssh://')):
         code, out = capture(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new',
-                             f'git@{remote["host"]}'], root, timeout=10)
+                             f'git@{remote.get("ssh_host") or remote["host"]}'], root, timeout=10)
         match = re.search(r'Hi ([\w-]+)!', out)
         if match:
             return match[1]
@@ -6350,8 +12941,19 @@ def pull_requests(root, credential_id=None):
         code, payload = github_request(remote['host'], cred['token'], 'GET', f'/repos/{repo}/pulls?state=open&per_page=30')
         if code == 200 and isinstance(payload, list):
             requests = [{'number': o['number'], 'title': o.get('title', ''), 'author': (o.get('user') or {}).get('login', ''),
-                         'head': (o.get('head') or {}).get('ref', ''), 'base': (o.get('base') or {}).get('ref', ''),
-                         'url': o.get('html_url', ''), 'draft': bool(o.get('draft')), 'updated': o.get('updated_at', '')} for o in payload]
+                         'head': (o.get('head') or {}).get('ref', ''),
+                         'head_repo': ((o.get('head') or {}).get('repo') or {}).get('full_name', ''),
+                         'head_sha': (o.get('head') or {}).get('sha', ''), 'base': (o.get('base') or {}).get('ref', ''),
+                         'url': o.get('html_url', ''), 'draft': bool(o.get('draft')), 'updated': o.get('updated_at', ''),
+                         'mergeable': o.get('mergeable'), 'merge_state': o.get('mergeable_state')} for o in payload]
+            thread_data = unresolved_review_threads(remote['host'], cred['token'], remote['owner'], remote['name'], requests)
+            for request in requests:
+                details = thread_data.get(request['number']) if thread_data is not None else None
+                request['unresolved_threads'] = details.get('unresolved_threads') if details is not None else None
+                if details and details.get('mergeable'):
+                    request['mergeability'] = details['mergeable']
+                else:
+                    request['mergeability'] = request.get('merge_state') or request.get('mergeable')
             return dict(base, status='ok', requests=requests, source=cred['source'], login=cred['login'], credentials=summaries, credential=cred['id'])
         last = (code, payload, cred)
     code, payload, cred = last
@@ -6361,6 +12963,206 @@ def pull_requests(root, credential_id=None):
                     reason=f'GitHub refused ({code} {message}). The account{" @" + cred["login"] if cred["login"] else ""} cannot see {repo}, '
                            'or the token lacks the repo scope.')
     return dict(base, status='error', requests=[], credentials=summaries, reason=message or f'GitHub did not answer (HTTP {code}).')
+
+
+def unresolved_review_threads(host, token, owner, name, requests):
+    """Fetch every open PR's unresolved thread count and mergeability, or None if GitHub can't provide them."""
+    pending = {request['number']: None for request in requests}
+    counts = {number: 0 for number in pending}
+    mergeability = {number: None for number in pending}
+    while pending:
+        fields = []
+        for number, cursor in pending.items():
+            after = f', after: {json.dumps(cursor)}' if cursor else ''
+            fields.append(f'pr_{number}: pullRequest(number: {number}) {{ mergeable reviewThreads(first: 100{after}) {{ '
+                          'nodes { id isResolved path line originalLine } pageInfo { hasNextPage endCursor } } }')
+        query = (f'query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ ' + ' '.join(fields) + ' } }')
+        code, payload = github_request(host, token, 'POST', '/graphql', {'query': query})
+        if code != 200 or not isinstance(payload, dict) or payload.get('errors'):
+            return None
+        repository = (payload.get('data') or {}).get('repository') or {}
+        next_pending = {}
+        for number in pending:
+            pr = repository.get(f'pr_{number}') or {}
+            mergeability[number] = pr.get('mergeable')
+            connection = pr.get('reviewThreads')
+            if not isinstance(connection, dict):
+                return None
+            counts[number] += sum(not thread.get('isResolved', False) for thread in connection.get('nodes', []))
+            page = connection.get('pageInfo') or {}
+            if page.get('hasNextPage'):
+                cursor = page.get('endCursor')
+                if not cursor:
+                    return None
+                next_pending[number] = cursor
+        pending = next_pending
+    return {number: {'unresolved_threads': counts[number], 'mergeable': mergeability[number]} for number in counts}
+
+
+def pull_request_review_threads(host, token, owner, name, number):
+    """Fetch the unresolved threads and their comments for one expanded PR."""
+    query = (f'query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ '
+             f'pullRequest(number: {int(number)}) {{ reviewThreads(first: 100) {{ '
+             'nodes { id isResolved viewerCanResolve path line originalLine comments(first: 100) { nodes { author { login } body createdAt url } } } '
+             'pageInfo { hasNextPage endCursor } } } } }')
+    threads, cursor = [], None
+    while True:
+        paged = query
+        if cursor:
+            paged = paged.replace('reviewThreads(first: 100)', f'reviewThreads(first: 100, after: {json.dumps(cursor)})')
+        code, payload = github_request(host, token, 'POST', '/graphql', {'query': paged})
+        if code != 200 or not isinstance(payload, dict) or payload.get('errors'):
+            raise RuntimeError((payload or {}).get('message') or 'GitHub could not load review threads.')
+        pr = (((payload.get('data') or {}).get('repository') or {}).get('pullRequest') or {})
+        connection = pr.get('reviewThreads')
+        if not isinstance(connection, dict):
+            raise RuntimeError('GitHub did not return review threads for this pull request.')
+        threads.extend(thread for thread in connection.get('nodes', []) if not thread.get('isResolved'))
+        page = connection.get('pageInfo') or {}
+        if not page.get('hasNextPage'):
+            return threads
+        cursor = page.get('endCursor')
+        if not cursor:
+            raise RuntimeError('GitHub returned an incomplete review-thread page.')
+
+
+def pull_request_review_summaries(host, token, repo, number):
+    """Fetch the top-level PR review bodies (for example, an approval with a written summary)."""
+    code, payload = github_request(host, token, 'GET', f'/repos/{repo}/pulls/{int(number)}/reviews?per_page=100')
+    if code != 200 or not isinstance(payload, list):
+        message = payload.get('message', '') if isinstance(payload, dict) else ''
+        raise RuntimeError(message or f'GitHub could not load PR review comments (HTTP {code}).')
+    return [{'author': (review.get('user') or {}).get('login') or 'reviewer', 'body': review.get('body') or '',
+             'state': review.get('state') or '', 'submitted_at': review.get('submitted_at') or '', 'url': review.get('html_url') or ''}
+            for review in payload if (review.get('body') or '').strip()]
+
+
+def review_resolutions(reviews):
+    """For each review (oldest first), why nothing is left to fix in it, or None while it still asks for changes."""
+    latest = {review['author']: index for index, review in enumerate(reviews)}
+    reasons = []
+    for index, review in enumerate(reviews):
+        state = (review.get('state') or '').upper()
+        if state == 'APPROVED':
+            reasons.append('Approved: nothing to fix.')
+        elif state == 'DISMISSED':
+            reasons.append('Dismissed on GitHub.')
+        elif latest[review['author']] != index:
+            reasons.append(f'@{review["author"]} posted a newer review.')
+        else:
+            reasons.append(None)
+    return reasons
+
+
+def graphql_error(code, payload):
+    """GitHub's reason for a failed GraphQL call: it answers 200 with an `errors` list, so the HTTP code alone says nothing."""
+    if code == 200 and isinstance(payload, dict) and not payload.get('errors'):
+        return None
+    if not isinstance(payload, dict):
+        return f'HTTP {code}'
+    messages = [e.get('message') for e in payload.get('errors') or [] if isinstance(e, dict) and e.get('message')]
+    return '; '.join(messages) or payload.get('message') or f'HTTP {code}'
+
+
+class ReplyPosted(RuntimeError):
+    """The reply is on GitHub but resolving failed: a retry must only resolve, never reply twice."""
+
+
+def reply_to_review_thread(host, token, thread_id, body):
+    query = ('mutation($thread: ID!, $body: String!) { addPullRequestReviewThreadReply('
+             'input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { id } } }')
+    code, payload = github_request(host, token, 'POST', '/graphql', {'query': query, 'variables': {'thread': thread_id, 'body': body}})
+    error = graphql_error(code, payload)
+    if error:
+        raise RuntimeError(f'GitHub could not post the reply: {error}')
+    return True
+
+
+def resolve_review_thread(host, token, thread_id):
+    query = 'mutation($thread: ID!) { resolveReviewThread(input: {threadId: $thread}) { thread { isResolved } } }'
+    code, payload = github_request(host, token, 'POST', '/graphql', {'query': query, 'variables': {'thread': thread_id}})
+    error = graphql_error(code, payload)
+    resolved = not error and (((payload.get('data') or {}).get('resolveReviewThread') or {}).get('thread') or {}).get('isResolved')
+    if not resolved:
+        raise RuntimeError(f'GitHub did not resolve the thread: {error or "it is still open"}')
+    return True
+
+
+def reply_and_resolve_review_thread(host, token, thread_id, body):
+    """Post a reply to a review thread, then resolve it."""
+    reply_to_review_thread(host, token, thread_id, body)
+    try:
+        return resolve_review_thread(host, token, thread_id)
+    except RuntimeError as error:
+        raise ReplyPosted(f'The reply was posted. {error}') from error
+
+
+def reply_to_pull_request(host, token, repo, number, body):
+    """Reply to a top-level PR review body in the PR conversation; it has no thread to resolve."""
+    code, payload = github_request(host, token, 'POST', f'/repos/{repo}/issues/{int(number)}/comments', {'body': body})
+    if code not in (200, 201) or not isinstance(payload, dict) or not payload.get('id'):
+        raise RuntimeError((payload or {}).get('message') or f'GitHub could not reply to the pull request (HTTP {code}).')
+    return True
+
+
+def working_tree_fingerprint(root):
+    """Fingerprint tracked changes plus untracked file contents, for a before/after AI repair check."""
+    code, status = capture(['git', 'status', '--porcelain', '--untracked-files=all'], root, timeout=15)
+    if code:
+        raise RuntimeError('Could not inspect the repository before the AI fix.')
+    code, diff = capture(['git', 'diff', '--binary', 'HEAD'], root, timeout=15)
+    if code:
+        raise RuntimeError('Could not read the repository diff before the AI fix.')
+    content = [diff]
+    for entry in status.splitlines():
+        if entry.startswith('?? '):
+            try:
+                content.append(entry[3:] + '\0' + Path(root, entry[3:]).read_bytes().hex())
+            except OSError:
+                content.append(entry)
+    return hashlib.sha256('\n'.join(content).encode()).hexdigest()
+
+
+def review_fix_worktree_path(root, request):
+    """A stable, per-repository/PR/head path, outside both the selected checkout and the repo tree."""
+    common = (git_out(root, 'rev-parse', '--path-format=absolute', '--git-common-dir') or '').strip()
+    number, branch, head = request.get('number'), request.get('head') or '', request.get('head_sha') or ''
+    if not common or not str(number or '').isdigit() or not branch or not re.fullmatch(r'[0-9a-fA-F]{40,64}', head):
+        raise RuntimeError('GitHub did not provide a PR branch and exact head commit. Refresh the Requests list and try again.')
+    repo_key = hashlib.sha256(os.path.realpath(common).encode()).hexdigest()[:16]
+    branch_slug = re.sub(r'[^A-Za-z0-9._-]+', '-', branch).strip('.-_')[:48] or 'branch'
+    head_key = hashlib.sha256(f'{number}\0{head.lower()}'.encode()).hexdigest()[:10]
+    data_home = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local' / 'share'))).expanduser().resolve()
+    return data_home / 'nocturne' / 'pr-review-worktrees' / repo_key / f'{number}-{branch_slug}-{head_key}'
+
+
+def prepare_review_fix_worktree(root, request):
+    """Fetch the PR's exact head and reuse/create its detached, persistent AI-fix worktree."""
+    path = review_fix_worktree_path(root, request)
+    head = request['head_sha'].lower()
+    registered = set()
+    for line in (git_out(root, 'worktree', 'list', '--porcelain') or '').splitlines():
+        if line.startswith('worktree '):
+            registered.add(os.path.realpath(line[9:]))
+    if path.exists():
+        if os.path.realpath(path) not in registered:
+            raise RuntimeError(f'The isolated PR worktree path already exists and is not registered with Git: {path}')
+        current = (git_out(str(path), 'rev-parse', 'HEAD') or '').strip().lower()
+        if current != head:
+            raise RuntimeError(f'The saved PR worktree is at {current[:12]}, but this request is for {head[:12]}. Its changes were kept at {path}.')
+        return str(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ref = f'refs/nocturne/pr-review/{request["number"]}/head'
+    code, output = capture(['git', 'fetch', '--no-tags', 'origin', f'refs/pull/{request["number"]}/head:{ref}'], root, timeout=120)
+    if code:
+        raise RuntimeError(f'Could not fetch the PR head for its isolated worktree: {one_line(output or "git fetch failed", 300)}')
+    fetched = (git_out(root, 'rev-parse', ref) or '').strip().lower()
+    if fetched != head:
+        raise RuntimeError('The PR head changed after the Requests list loaded. Refresh the PR list before starting this fix.')
+    code, output = capture(['git', 'worktree', 'add', '--detach', str(path), head], root, timeout=60)
+    if code:
+        raise RuntimeError(f'Could not create the isolated PR worktree: {one_line(output or "git worktree add failed", 300)}')
+    return str(path)
 
 
 def add_forge_token(root, token):
@@ -6724,10 +13526,11 @@ def full_date(iso):
 
 
 class GitScreen(Gtk.ScrolledWindow):
-    """A full-page view of the project's repository: Git Flow, or GitKraken with a repository overview."""
-    TITLES = {'gitkraken': ('GitKraken', 'Open this project in the GitKraken desktop app.'),
-              'gateway': ('AI Gateway', 'One connection, multiple providers. Choose a model for each agent session.'),
-              'agent-tools': ('Skills', 'The skills that ship with Nocturne, for every Claude and Codex session it starts.')}
+    """The base of the full-page screens (AI Gateway, Skills, Rules): centered cards under a shared header."""
+    TITLES = {'gateway': ('AI Gateway', 'One connection, multiple providers. Choose a model for each agent session.'),
+              'agent-tools': ('Skills', 'The skills that ship with Nocturne, for every Claude, Codex and Gemini session it starts.'),
+              'agent-rules': ('Agent rules', 'Instructions for every agent session, and the rules of this project.'),
+              'phone': ('Phone', 'See your terminals, send prompts and answer approvals from the Nocturne app on your phone.')}
 
     def __init__(self, workspace, kind):
         super().__init__()
@@ -6742,34 +13545,37 @@ class GitScreen(Gtk.ScrolledWindow):
             getattr(self.body, f'set_margin_{side}')(28)
         self.add(self.body)
 
-    def refresh(self):
-        for child in self.body.get_children():
-            child.destroy()
-        path = self.workspace.project['path']
-        state = git_overview(path) if not self.workspace.scratch else git_state(path)
-        title = self.header()
-        if self.workspace.scratch:
-            card = self.card('Home is not a project', f'{title} works on an imported project folder.')
-            card.pack_start(self.actions([('Import project…', lambda: self.window.import_project(), 'accent')]), False, False, 0)
-        else:
-            self.build_kraken(state, path)
-        self.body.show_all()
-
     # Building blocks, all from the shared stylesheet.
 
     def header(self):
-        """The screen's head: icon, title and subtitle, then Refresh and Back to terminals. Returns the title."""
+        """The screen's head: an icon tile, title and subtitle, then square Refresh and Back to terminals buttons.
+        Returns the title."""
         title, subtitle = self.TITLES[self.kind]
         head = Gtk.Box(spacing=14)
-        head.pack_start(icon_image(self.kind, 34, self), False, False, 0)
+        tile = Gtk.Box(valign=Gtk.Align.CENTER)
+        tile.get_style_context().add_class('screen-icon')
+        tile.pack_start(icon_image(self.kind, 24, self), False, False, 0)
+        head.pack_start(tile, False, False, 0)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
         text.pack_start(label(title, 'screen-title'), False, False, 0)
         text.pack_start(label(subtitle, 'muted'), False, False, 0)
         head.pack_start(text, True, True, 0)
-        head.pack_end(button('Back to terminals', lambda _: self.workspace.show_screen(None), 'outline'), False, False, 0)
-        head.pack_end(button('Refresh', lambda _: self.refresh(), 'outline'), False, False, 0)
+        for name, callback in (('arrow-left', lambda _: self.workspace.show_screen(None)), ('refresh', lambda _: self.refresh())):
+            tool = self.icon_button(name, callback)
+            tool.set_valign(Gtk.Align.CENTER)
+            head.pack_end(tool, False, False, 0)
         self.body.pack_start(head, False, False, 6)
         return title
+
+    def icon_button(self, name, callback, *classes, color=None):
+        """A square icon-only button (Lucide icon from assets/icons); `accent` is the one primary action."""
+        tool = Gtk.Button()
+        tool.add(icon_image(name, 16, self, color=color or (glyph_color(classes) if 'accent' in classes else None)))
+        tool.get_style_context().add_class('tool-btn')
+        for style in classes:
+            tool.get_style_context().add_class(style)
+        tool.connect('clicked', callback)
+        return tool
 
     def card(self, title, hint=None):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -6799,131 +13605,6 @@ class GitScreen(Gtk.ScrolledWindow):
             text.set_hexpand(True)
             grid.attach(text, 1, i, 1, 1)
         card.pack_start(grid, False, False, 0)
-
-    STATUS = {'M': ('M', 'warn'), 'A': ('A', 'add'), '?': ('U', 'add'), 'D': ('D', 'del'), 'R': ('R', 'git-kraken'),
-              'C': ('C', 'git-kraken'), 'T': ('T', 'warn'), '!': ('!', 'del')}
-
-    def changes_card(self, path, changes):
-        """Changed files with their own +added / −deleted counts; selecting one shows its diff below."""
-        card = self.card('Changes', None if changes else 'Working tree clean. Nothing to commit.')
-        if not changes:
-            return
-        added = sum(c['added'] or 0 for c in changes)
-        deleted = sum(c['deleted'] or 0 for c in changes)
-        total = Gtk.Box(spacing=12)
-        total.pack_start(label(f'{len(changes)} file{"s" if len(changes) != 1 else ""} changed', 'value'), False, False, 0)
-        total.pack_start(label(f'+{added}', 'add'), False, False, 0)
-        total.pack_start(label(f'−{deleted}', 'del'), False, False, 0)
-        total.pack_end(button('Full diff in terminal', lambda _: self.workspace.new_session(
-            'shell', record={'kind': 'shell', 'name': 'git · diff', 'id': None}, requires='git', style='git-flow', transient=True,
-            command='git status -sb && git --no-pager diff --color=always --stat HEAD; git diff --color=always HEAD'), 'outline'), False, False, 0)
-        card.pack_start(total, False, False, 0)
-        files = Gtk.ListBox()
-        for change in changes:
-            row = Gtk.ListBoxRow()
-            row.change = change
-            line = Gtk.Box(spacing=10)
-            mark, style = self.STATUS.get(change['status'], (change['status'], 'warn'))
-            status = label(mark, style)
-            status.get_style_context().add_class('change-status')
-            status.set_tooltip_text({'M': 'Modified', 'A': 'Added', 'U': 'Untracked', 'D': 'Deleted', 'R': 'Renamed', 'C': 'Copied',
-                                     'T': 'Type changed', '!': 'Conflict'}.get(mark, mark))
-            line.pack_start(status, False, False, 0)
-            name = label(f'{change["old"]} → {change["path"]}' if change['old'] else change['path'], 'mono')
-            name.set_ellipsize(Pango.EllipsizeMode.START)
-            name.set_max_width_chars(60)
-            line.pack_start(name, True, True, 0)
-            if change['added'] is None:
-                line.pack_end(label('binary', 'menu-hint'), False, False, 0)
-            else:
-                line.pack_end(label(f'−{change["deleted"]}', 'del'), False, False, 0)
-                line.pack_end(label(f'+{change["added"]}', 'add'), False, False, 0)
-            row.add(line)
-            files.add(row)
-        card.pack_start(files, False, False, 0)
-        self.diff_title = label('', 'section')
-        card.pack_start(self.diff_title, False, False, 4)
-        frame = Gtk.ScrolledWindow()
-        frame.get_style_context().add_class('diff')
-        frame.set_size_request(-1, 340)
-        frame.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        self.diff = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, left_margin=10, right_margin=10, top_margin=8, bottom_margin=8)
-        buffer = self.diff.get_buffer()
-        for tag, color in (('add', '#a6d8a0'), ('del', '#ef8195'), ('hunk', '#8dd4d0'), ('meta', '#8e90a2')):
-            buffer.create_tag(tag, foreground=tone(color))
-        frame.add(self.diff)
-        card.pack_start(frame, False, False, 0)
-        files.connect('row-selected', lambda _, row: row and self.show_diff(path, row.change))
-        files.select_row(files.get_row_at_index(0))
-
-    def show_diff(self, path, change):
-        self.diff_title.set_text(f'DIFF  ·  {change["path"]}')
-        buffer = self.diff.get_buffer()
-        buffer.set_text('')
-        lines = git_file_diff(path, change).splitlines()
-        if not lines:
-            lines = ['Binary file or no textual difference.']
-        end = buffer.get_end_iter()
-        for line in lines[:4000]:
-            tag = ('meta' if line.startswith(('diff ', 'index ', '--- ', '+++ ', 'new file', 'deleted file', 'similarity', 'rename '))
-                   else 'hunk' if line.startswith('@@') else 'add' if line.startswith('+') else 'del' if line.startswith('-') else None)
-            buffer.insert_with_tags_by_name(end, line + '\n', tag) if tag else buffer.insert(end, line + '\n')
-        if len(lines) > 4000:
-            buffer.insert_with_tags_by_name(end, f'… {len(lines) - 4000} more lines. Use “Full diff in terminal”.\n', 'meta')
-
-    def not_a_repo(self, path, action, callback):
-        card = self.card('Not a git repository', f'{display_path(path)} has no git history yet.')
-        card.pack_start(self.actions([(action, callback, 'accent')]), False, False, 0)
-
-    # Git Flow
-
-    def build_kraken(self, state, path):
-        argv = gitkraken_argv()
-        how = 'Flathub' if argv and argv[0] == 'flatpak' else argv[0] if argv else None
-        card = self.card('Desktop app', f'Installed  ·  {how}' if argv else
-                         'Not installed. Nocturne can install it from Flathub for your user and then open this project.'
-                         if shutil.which('flatpak') else 'Not installed. Get it from https://www.gitkraken.com/download.')
-        if argv or shutil.which('flatpak'):
-            card.pack_start(self.actions([('Open in GitKraken' if argv else 'Install from Flathub', lambda: self.window.open_gitkraken(self.workspace), 'accent')]), False, False, 0)
-        if not state['repo']:
-            self.not_a_repo(path, 'Initialize repository', lambda: self.init_repo(path))
-            return
-        card = self.card('Repository')
-        sync = (f'{state["ahead"]} ahead, {state["behind"]} behind {state["upstream"]}' if state['ahead'] or state['behind']
-                else f'up to date with {state["upstream"]}') if state['upstream'] else 'no upstream'
-        changes = git_changes(path)
-        self.facts(card, [('Branch', state['branch'] or 'detached HEAD', 'ref'), ('Sync', sync, None),
-                          ('Working tree', change_summary(changes), 'warn' if changes else 'ok')]
-                   + [(name, url, None) for name, url in state['remotes']] + ([] if state['remotes'] else [('Remotes', 'none', None)]))
-        self.changes_card(path, changes)
-        card = self.card('Recent commits', None if state['commits'] else 'No commits yet.')
-        grid = Gtk.Grid(column_spacing=14, row_spacing=6)
-        for i, (sha, refs, subject, date, author) in enumerate(state['commits']):
-            grid.attach(label(sha, 'warn'), 0, i, 1, 1)
-            line = Gtk.Box(spacing=8)
-            if refs:
-                tags = label(refs, 'ref')
-                tags.set_ellipsize(Pango.EllipsizeMode.END)
-                tags.set_max_width_chars(20)
-                line.pack_start(tags, False, False, 0)
-            message = label(subject, 'mono')
-            message.set_ellipsize(Pango.EllipsizeMode.END)
-            message.set_max_width_chars(30)
-            line.pack_start(message, True, True, 0)
-            line.set_hexpand(True)
-            grid.attach(line, 1, i, 1, 1)
-            when = label(date, 'menu-hint')
-            when.set_tooltip_text(f'{author}\n{subject}')
-            grid.attach(when, 2, i, 1, 1)
-        card.pack_start(grid, False, False, 0)
-
-    def init_repo(self, path):
-        if not self.window.confirm(f'Run git init in {display_path(path)}?\n\nNo files are committed.'):
-            return
-        result = subprocess.run(['git', '-C', path, 'init'], capture_output=True, text=True)
-        if result.returncode:
-            self.window.message(f'git init failed:\n{result.stderr.strip()}')
-        self.refresh()
 
 
 class GatewayScreen(GitScreen):
@@ -7051,6 +13732,330 @@ class GatewayScreen(GitScreen):
                                    requires='env', transient=True)
 
 
+def write_rule_file(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f'.{path.name}.tmp')
+    temp.write_text(text)
+    temp.replace(path)
+
+
+def add_project_rule(folder, text):
+    """A new rule in <folder>/.nocturne/rules, written as one sentence. With no pattern or command, the agent reviews its own changes
+    against it at a turn's end; /nocturne-rules (or the file itself) can add a check. Returns the file."""
+    text = ' '.join(text.split())
+    words = [w for w in re.findall(r'[a-z0-9]+', text.lower()) if w not in ('a', 'an', 'the', 'in', 'of', 'to', 'and', 'or')]
+    stem = '-'.join(words[:5]) or 'rule'
+    folder = Path(folder, hooklib().RULES)
+    name, number = stem, 2
+    while (folder / f'{name}.md').exists():
+        name, number = f'{stem}-{number}', number + 1
+    path = folder / f'{name}.md'
+    write_rule_file(path, f'---\nname: {name}\ndescription: {text}\n---\n')
+    return path
+
+
+def edit_project_rule(path, text):
+    """A rule's sentence changed, keeping its name, files, pattern and command."""
+    text = ' '.join(text.split())
+    lines = Path(path).read_text().split('\n')
+    if lines and lines[0].strip() == '---' and '---' in (x.strip() for x in lines[1:]):
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() == '---')
+        at = next((i for i in range(1, end) if re.match(r'(description|rule):', lines[i], re.I)), None)
+        if at is None:
+            lines.insert(1, f'description: {text}')
+        else:
+            lines[at] = f'{lines[at].split(':', 1)[0]}: {text}'
+    else:  # A rule written as its first line.
+        at = next((i for i, x in enumerate(lines) if x.strip()), None)
+        lines[at if at is not None else 0:at + 1 if at is not None else 0] = [text]
+    write_rule_file(Path(path), '\n'.join(lines))
+
+
+class AgentRulesScreen(GitScreen):
+    """User instructions for agent sessions: the global ones shared by every workspace (agent-tools.json), and the open project's
+    own rules (.nocturne/rules), which are also reviewed at every turn's end. Each rule is an accordion item: its header folds
+    the full text and the edit / open / remove icons."""
+
+    def __init__(self, workspace, kind):
+        super().__init__(workspace, kind)
+        self.opened = set()  # Keys of the rules left open; kept across refreshes.
+
+    def refresh(self):
+        for child in self.body.get_children():
+            child.destroy()
+        self.header()
+        rules = agent_tools()['agent_rules']
+        box = self.rules_card('Rules for every project', 'These instructions are sent when a session starts and loaded again after a compact. Changes apply to new sessions.',
+                              self.add_rule, True)
+        if not rules:
+            box.pack_start(label('No global rules yet.', 'muted'), False, False, 0)
+        items = []
+        for index, rule in enumerate(rules):
+            if not isinstance(rule, str) or not rule.strip():
+                continue
+            actions = [('pencil', lambda _, i=index: self.edit_rule(i), None), ('trash', lambda _, i=index: self.remove_rule(i), 'danger')]
+            items.append(self.fold_item(f'global:{index}', f'Rule {index + 1}', rule.strip().splitlines()[0], self.rule_body(rule, None, None, actions)))
+        self.rule_list(box, items)
+        self.project_card()
+        self.body.show_all()
+
+    def rules_card(self, title, hint, add, primary):
+        """A card with its title and hint on the left and the add icon on the right."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.get_style_context().add_class('card')
+        head = Gtk.Box(spacing=12)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        text.pack_start(label(title.upper(), 'section'), False, False, 0)
+        note = label(hint, 'muted')
+        note.set_line_wrap(True)
+        note.set_max_width_chars(80)  # Every screen keeps the same width.
+        text.pack_start(note, False, False, 0)
+        head.pack_start(text, True, True, 0)
+        if add:
+            plus = self.icon_button('session-add', lambda _: add(), *(('accent',) if primary else ()))
+            plus.set_valign(Gtk.Align.START)
+            head.pack_end(plus, False, False, 0)
+        box.pack_start(head, False, False, 0)
+        self.body.pack_start(box, False, False, 0)
+        return box
+
+    def rule_list(self, box, items):
+        if items:
+            frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            frame.get_style_context().add_class('accordion')
+            frame.get_style_context().add_class('rule-list')
+            for item in items:
+                frame.pack_start(item, False, False, 0)
+            box.pack_start(frame, False, False, 0)
+
+    def rule_body(self, text, meta, error, actions):
+        """What an open rule shows: its whole sentence, where it applies, a problem if there is one, and the action icons."""
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sentence = label(text.strip(), 'review-body')
+        sentence.set_line_wrap(True)
+        sentence.set_max_width_chars(72)
+        sentence.set_selectable(True)
+        body.pack_start(sentence, False, False, 0)
+        for line, style in ((meta, 'menu-hint'), (error and f'Not checked: {error}.', 'del')):
+            if line:
+                note = label(line, style)
+                note.set_line_wrap(True)
+                note.set_max_width_chars(72)
+                body.pack_start(note, False, False, 0)
+        row = Gtk.Box(spacing=6)
+        row.get_style_context().add_class('accordion-actions')
+        for name, callback, tone_class in actions:
+            row.pack_start(self.icon_button(name, callback, *(('tool-danger',) if tone_class else ()), color='#ef8195' if tone_class else None), False, False, 0)
+        body.pack_start(row, False, False, 0)
+        return body
+
+    def fold_item(self, key, title, summary, body, pill=None, bad=False):
+        """One rule: a header that folds its body in place (chevron, name, a check pill, the first line while folded)."""
+        item = g_box(True, 0, 'accordion-item')
+        head = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+        head.get_style_context().add_class('accordion-head')
+        row = g_box(False, 10)
+        chevron = GlyphLabel('▸', ('accordion-chevron',), tint=('muted',), xalign=0.5, size=14)
+        row.pack_start(chevron, False, False, 0)
+        row.pack_start(g_label(title, 'review-author', ellipsize=Pango.EllipsizeMode.END, width=28), False, False, 0)
+        if pill:
+            tag = g_label(pill, *(('rule-pill', 'rule-pill-bad') if bad else ('rule-pill',)))
+            tag.set_valign(Gtk.Align.CENTER)
+            row.pack_start(tag, False, False, 0)
+        brief = g_label(summary, 'review-summary', ellipsize=Pango.EllipsizeMode.END, width=40)
+        brief.set_no_show_all(True)  # The first line stands in for the body only while the rule is folded.
+        row.pack_start(brief, True, True, 0)
+        head.add(row)
+        panel = g_box(True, 0, 'accordion-body', 'rule-body')
+        panel.pack_start(body, False, False, 0)
+        panel.set_no_show_all(True)
+
+        def show(open_):
+            chevron.set_text('▾' if open_ else '▸')
+            brief.set_visible(not open_)
+            style = item.get_style_context()
+            (style.add_class if open_ else style.remove_class)('open')
+            if open_:
+                body.show_all()  # show_all() stops at a no_show_all widget, so the panel itself is shown on its own.
+                panel.show()
+            else:
+                panel.hide()
+
+        def toggle(_):
+            self.opened.symmetric_difference_update({key})
+            show(key in self.opened)
+        head.connect('clicked', toggle)
+        item.pack_start(head, False, False, 0)
+        item.pack_start(panel, False, False, 0)
+        show(key in self.opened)
+        return item
+
+    def project_folder(self):
+        return None if self.workspace.scratch else self.workspace.project.get('path')
+
+    def project_card(self):
+        folder = self.project_folder()
+        box = self.rules_card('Rules for this project', 'Saved in .nocturne/rules and loaded when a session starts. At the end of every turn the '
+                              'lines the agent added are reviewed against them, and a broken rule sends it back to fix it. A rule checked by '
+                              'a pattern or a command can be written with /nocturne-rules in a session.',
+                              self.add_project_rule if folder else None, False)
+        if not folder:
+            box.pack_start(label('Open a project to set its rules.', 'muted'), False, False, 0)
+            return
+        rules = hooklib().list_rules(folder)
+        if not rules:
+            box.pack_start(label('No rules for this project yet.', 'muted'), False, False, 0)
+        items = []
+        for rule in rules:
+            check = 'pattern and command' if rule['forbid'] and rule['command'] else 'pattern' if rule['forbid'] or rule['error'] else 'command' if rule['command'] else 'agent review'
+            meta = 'Applies to ' + (', '.join(rule['files']) or 'every file')
+            actions = [('pencil', lambda _, r=rule: self.edit_project_rule(r), None), ('file', lambda _, r=rule: self.open_project_rule(r), None),
+                       ('trash', lambda _, r=rule: self.remove_project_rule(r), 'danger')]
+            items.append(self.fold_item(f'project:{rule["file"]}', rule['name'], rule['rule'].strip().splitlines()[0] if rule['rule'].strip() else '',
+                                        self.rule_body(rule['rule'], meta, rule['error'], actions), pill=check, bad=bool(rule['error'])))
+        self.rule_list(box, items)
+
+    def add_project_rule(self):
+        folder = self.project_folder()
+        value = folder and self.window.ask_text('Add project rule', '', 'For this project only, e.g. Avoid using any in types.', 'Add')
+        if value and value.strip():
+            try:
+                add_project_rule(folder, value)
+            except OSError as error:
+                self.window.message(f'Could not save the rule: {error.strerror or error}.')
+            self.refresh()
+
+    def edit_project_rule(self, rule):
+        value = self.window.ask_text('Edit project rule', rule['rule'], None, 'Save')
+        if value and value.strip():
+            try:
+                edit_project_rule(rule['file'], value)
+            except OSError as error:
+                self.window.message(f'Could not save the rule: {error.strerror or error}.')
+            self.refresh()
+
+    def open_project_rule(self, rule):
+        """The rule file in the editor, for its files, pattern or command."""
+        self.workspace.show_screen(None)
+        self.workspace.open_file(rule['file'])
+
+    def remove_project_rule(self, rule):
+        if self.window.confirm(f'Remove the rule "{rule["name"]}" from this project?'):
+            try:
+                os.unlink(rule['file'])
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                self.window.message(f'Could not remove the rule: {error.strerror or error}.')
+            self.refresh()
+
+    def add_rule(self):
+        value = self.window.ask_text('Add agent rule', '', 'Applies to every project and new agent session.', 'Add')
+        if value:
+            config = agent_tools()
+            config['agent_rules'].append(value)
+            save_agent_tools(config)
+            self.refresh()
+
+    def edit_rule(self, index):
+        config = agent_tools()
+        if index >= len(config['agent_rules']):
+            return
+        value = self.window.ask_text('Edit agent rule', config['agent_rules'][index], None, 'Save')
+        if value:
+            config['agent_rules'][index] = value
+            save_agent_tools(config)
+            self.refresh()
+
+    def remove_rule(self, index):
+        config = agent_tools()
+        if index < len(config['agent_rules']) and self.window.confirm('Remove this agent rule from every project?'):
+            config['agent_rules'].pop(index)
+            save_agent_tools(config)
+            self.refresh()
+
+
+class PhoneScreen(GitScreen):
+    """Pairing for the Nocturne phone app: a QR code holding this machine's addresses and a fresh key. While a phone is
+    paired, PhoneBridge listens; Unpair forgets the key and stops it. The code is hidden until asked for."""
+
+    def __init__(self, workspace, kind):
+        super().__init__(workspace, kind)
+        self.show_code = False
+
+    def refresh(self):
+        for child in self.body.get_children():
+            child.destroy()
+        self.header()
+        bridge, pairing = self.window.phone, phone_pairing()
+        box = self.card('Pair a phone', 'Open the Nocturne app on your phone, on the same network, and scan the code. Everything '
+                        'between them is encrypted with the key in the code, so only a phone that scanned it can see your '
+                        'terminals, send prompts, answer approvals or type a sudo password.')
+        if not pairing:
+            box.pack_start(self.actions([('Pair a phone', self.pair, 'accent')]), False, False, 0)
+            self.body.show_all()
+            return
+        addresses = phone_addresses()
+        listening = bridge.server is not None
+        self.facts(box, [('Status', 'Listening' if listening else bridge.error or 'Not listening', 'ok' if listening else 'del'),
+                         ('Address', ', '.join(f'{a}:{pairing["port"]}' for a in addresses) or 'No network', 'mono'),
+                         ('Last request', ago(bridge.last_seen) if bridge.last_seen else 'never', None)])
+        if self.show_code:
+            box.pack_start(self.qr_image(phone_pair_link(pairing, addresses)), False, False, 0)
+            note = label('Anyone who scans this code can use your terminals. Hide it once your phone is paired.', 'muted')
+            note.set_line_wrap(True)
+            note.set_max_width_chars(80)
+            box.pack_start(note, False, False, 0)
+        box.pack_start(self.actions([('Hide pairing code' if self.show_code else 'Show pairing code', self.toggle_code, 'outline'),
+                                     ('Unpair', self.unpair, 'outline')]), False, False, 0)
+        self.body.show_all()
+
+    def qr_image(self, text):
+        """The QR code drawn module by module: dark on white with a quiet zone. Part of the code, so never toned."""
+        matrix = qr_matrix(text)
+        scale, quiet = 5, 4
+        side = (len(matrix) + quiet * 2) * scale
+        area = Gtk.DrawingArea(halign=Gtk.Align.START)
+        area.set_size_request(side, side)
+        area.qr = matrix
+
+        def draw(_, cr):
+            cr.set_source_rgb(1, 1, 1)
+            cr.rectangle(0, 0, side, side)
+            cr.fill()
+            cr.set_source_rgb(0, 0, 0)
+            for y, row in enumerate(matrix):
+                for x, dark in enumerate(row):
+                    if dark:
+                        cr.rectangle((x + quiet) * scale, (y + quiet) * scale, scale, scale)
+            cr.fill()
+        area.connect('draw', draw)
+        return area
+
+    def pair(self):
+        """A fresh key, saved readable by the user only, and the bridge started on the first free port."""
+        key = secrets.token_bytes(32)
+        for port in range(PHONE_PORT, PHONE_PORT + 10):
+            write_private_json(phone_file(), {'key': b64url(key), 'port': port, 'paired_at': time.time()})
+            if self.window.phone.start(phone_pairing()):
+                break
+        self.show_code = True
+        self.refresh()
+
+    def toggle_code(self):
+        self.show_code = not self.show_code
+        self.refresh()
+
+    def unpair(self):
+        if not self.window.confirm('Unpair the phone? It will no longer see or type into your terminals. Pairing again shows a new code.'):
+            return
+        self.window.phone.stop()
+        self.window.phone.pairing = self.window.phone.push_token = None
+        phone_file().unlink(missing_ok=True)
+        self.show_code = False
+        self.refresh()
+
+
 class AgentToolsScreen(GitScreen):
     """Skills: only the skills that ship inside Nocturne, across the whole page. The list on the left picks one; the right
     side shows what it does, how to run it, examples and its instructions. Its switch is read when a session starts."""
@@ -7134,7 +14139,7 @@ class AgentToolsScreen(GitScreen):
         head.pack_start(label(name, 'screen-title'), False, False, 0)
         switch = Gtk.ToggleButton(label='On' if self.enabled(name) else 'Off', active=self.enabled(name))
         switch.get_style_context().add_class('chip')
-        switch.set_tooltip_text('Offer this skill to new Claude and Codex sessions')
+        switch.set_tooltip_text('Offer this skill to new Claude, Codex and Gemini sessions')
 
         def toggled(widget):
             widget.set_label('On' if widget.get_active() else 'Off')
@@ -7147,8 +14152,11 @@ class AgentToolsScreen(GitScreen):
         about = label(skill['description'], 'skill-about')
         about.set_line_wrap(True)
         page.pack_start(about, False, False, 0)
-        how = f'Runs only when you type /{name} in Claude or ${name} in Codex. Sessions never load or pick it by themselves.'
-        page.pack_start(label(how, 'menu-hint'), False, False, 0)
+        how = (f'Runs only when you type /{name} in Claude or Gemini, or ${name} in Codex. Claude and Codex sessions never load '
+               'or pick it by themselves; Gemini lists skills to its model, which asks you before it activates one.')
+        how = label(how, 'menu-hint')
+        how.set_line_wrap(True)
+        page.pack_start(how, False, False, 0)
         if SKILL_AUTOMATIC.get(name):
             note = label(SKILL_AUTOMATIC[name], 'ok')
             note.set_line_wrap(True)
@@ -7163,7 +14171,7 @@ class AgentToolsScreen(GitScreen):
             def fill():
                 for child in rows.get_children():
                     child.destroy()
-                sigil = '/' if self.cli == 'claude' else '$'
+                sigil = '$' if self.cli == 'codex' else '/'
                 for sample in samples:
                     text = f'{sigil}{name} {sample}'.strip()
                     line = Gtk.Box(spacing=8)
@@ -7180,17 +14188,17 @@ class AgentToolsScreen(GitScreen):
             def pick(widget, cli):
                 if not widget.get_active():
                     if self.cli == cli:
-                        widget.set_active(True)  # One of the two always stays chosen.
+                        widget.set_active(True)  # One of them always stays chosen.
                     return
                 self.cli = cli
-                other = choices['codex' if cli == 'claude' else 'claude']
-                if other.get_active():
-                    other.set_active(False)
+                for other in (c for c in choices if c != cli):
+                    if choices[other].get_active():
+                        choices[other].set_active(False)
                 fill()
-            for cli in ('claude', 'codex'):
+            for cli in ('claude', 'codex', 'gemini'):
                 choice = Gtk.ToggleButton(label=AGENTS[cli]['label'], active=self.cli == cli)
                 choice.get_style_context().add_class('chip')
-                choice.set_tooltip_text(f'Show the examples as {"/" if cli == "claude" else "$"}{name} for {AGENTS[cli]["label"]}')
+                choice.set_tooltip_text(f'Show the examples as {"$" if cli == "codex" else "/"}{name} for {AGENTS[cli]["label"]}')
                 choice.connect('toggled', pick, cli)
                 choices[cli] = choice
                 bar.pack_start(choice, False, False, 0)
@@ -7222,9 +14230,12 @@ class AgentToolsScreen(GitScreen):
 # ── Changes dock UI: Atelier's GitPanel and its modals (apps/web/src/views/git), rebuilt in GTK ─────────────────────
 
 def g_label(text, *classes, wrap=False, ellipsize=None, width=None, xalign=0.0, selectable=False, tooltip=None):
-    widget = Gtk.Label(label=text, xalign=xalign)
-    for name in classes:
-        widget.get_style_context().add_class(name)
+    if glyph_split(text)[0]:
+        widget = GlyphLabel(text, classes, xalign=xalign)
+    else:
+        widget = Gtk.Label(label=text, xalign=xalign)
+        for name in classes:
+            widget.get_style_context().add_class(name)
     if wrap:
         widget.set_line_wrap(True)
         widget.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -7241,7 +14252,7 @@ def g_label(text, *classes, wrap=False, ellipsize=None, width=None, xalign=0.0, 
 
 def g_button(text, callback, *classes, tooltip=None, sensitive=True, child=None):
     widget = Gtk.Button()
-    widget.add(child or Gtk.Label(label=text))
+    widget.add(child or GlyphLabel(text, (), tint=classes))
     for name in classes:
         widget.get_style_context().add_class(name)
     if tooltip:
@@ -7258,9 +14269,302 @@ def g_box(vertical=False, spacing=0, *classes):
     return widget
 
 
+MD_INLINE = re.compile(r'(`[^`]+`|\*\*.+?\*\*|__.+?__|(?<![*\w])\*[^*\s][^*]*\*(?!\*)|\[([^]]+)\]\(([^)\s]+)\))')
+
+
+def md_inline(text):
+    """Pango markup for one line of GitHub Markdown: code spans, bold, italics and links; everything else escaped."""
+    out, position = [], 0
+    for token in MD_INLINE.finditer(text):
+        out.append(GLib.markup_escape_text(text[position:token.start()]))
+        value = token.group(0)
+        if value.startswith('`'):
+            mono = GLib.markup_escape_text(MONO_FONT.get_family() or 'monospace')
+            out.append(f'<span font_family="{mono}" size="92%" background="{tone("#27272a")}" foreground="{tone("#e7ca8b")}">'
+                       f' {GLib.markup_escape_text(value[1:-1])} </span>')
+        elif value.startswith(('**', '__')):
+            out.append(f'<b>{md_inline(value[2:-2])}</b>')
+        elif value.startswith('*'):
+            out.append(f'<i>{md_inline(value[1:-1])}</i>')
+        else:
+            out.append(f'<a href="{GLib.markup_escape_text(token.group(3))}">{GLib.markup_escape_text(token.group(2))}</a>')
+        position = token.end()
+    out.append(GLib.markup_escape_text(text[position:]))
+    return ''.join(out)
+
+
+def md_markup(text):
+    """Pango markup for a GitHub comment: headings, lists, quotes, rules and code blocks, with HTML comments dropped."""
+    text = re.sub(r'<!--.*?-->', '', (text or '').replace('\r\n', '\n'), flags=re.S)
+    lines, fenced, gap = [], False, False
+    mono = GLib.markup_escape_text(MONO_FONT.get_family() or 'monospace')
+    for raw in text.split('\n'):
+        line = raw.rstrip()
+        if re.match(r'^\s*(```|~~~)', line):
+            fenced = not fenced
+            continue
+        if fenced:
+            lines.append(f'<span font_family="{mono}" size="92%" foreground="{tone("#e7ca8b")}">  {GLib.markup_escape_text(line)}</span>')
+            continue
+        if not line.strip():
+            gap = bool(lines)
+            continue
+        heading = re.match(r'^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$', line)
+        if gap or (heading and lines):
+            lines.append('')
+        gap = False
+        if heading:
+            size = ('115%', '108%', '100%')[min(len(heading.group(1)), 3) - 1]
+            lines.append(f'<span size="{size}" weight="bold" foreground="{tone("#fafafa")}">{md_inline(heading.group(2))}</span>')
+        elif re.match(r'^\s*([-*_])(?:\s*\1){2,}\s*$', line):
+            lines.append(f'<span foreground="{tone("#27272a")}">{"─" * 32}</span>')
+        elif quote := re.match(r'^\s*>\s?(.*)$', line):
+            lines.append(f'<span foreground="{tone("#a1a1aa")}">┃  {md_inline(quote.group(1))}</span>')
+        elif item := re.match(r'^(\s*)([-+*]|\d+[.)])\s+(.*)$', line):
+            marker = '•' if item.group(2) in '-+*' else item.group(2)
+            indent = '    ' * (len(item.group(1).expandtabs(2)) // 2)
+            lines.append(f'{indent}<span foreground="{tone("#fafafa")}">{marker}</span>  {md_inline(item.group(3))}')
+        else:
+            lines.append(md_inline(line.strip()))
+    return '\n'.join(lines)
+
+
+def md_summary(text, limit=140):
+    """The first line of a comment as plain text, for a collapsed accordion row."""
+    text = re.sub(r'<!--.*?-->', '', text or '', flags=re.S)
+    for line in text.splitlines():
+        line = re.sub(r'^\s*(#{1,6}\s+|>\s*|[-+*]\s+|\d+[.)]\s+)', '', line)
+        line = re.sub(r'\*\*|__|`|^\*|\*$', '', line).strip()
+        line = re.sub(r'\[([^]]+)\]\([^)]+\)', r'\1', line)
+        if line and not re.match(r'^[-*_=~`]{3,}$', line):
+            return line[:limit]
+    return '(empty comment)'
+
+
+def md_label(text):
+    """A wrapped, selectable label showing a GitHub comment's Markdown."""
+    label = g_label('', 'review-body', wrap=True, selectable=True, width=96)
+    label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    markup = md_markup(text)
+    try:
+        Pango.parse_markup(re.sub(r'</?a\b[^>]*>', '', markup), -1, '\0')  # <a> is GtkLabel's own tag, unknown to Pango.
+        label.set_markup(markup or GLib.markup_escape_text('(empty comment)'))
+    except GLib.Error:
+        label.set_text((text or '').strip() or '(empty comment)')  # Never lose a comment to a markup slip.
+    label.connect('activate-link', lambda _, uri: (Gio.AppInfo.launch_default_for_uri(uri, None), True)[1])
+    return label
+
+
+CODE_LINES = 10  # Lines of code or Markdown a chat block shows before "Read more".
+
+
+def diff_markup(rows):
+    """Diff lines ('+', '-', ' ', '@@') as Pango markup in the diff colors (add, del, hunk), toned for the appearance."""
+    colors = {'+': tone('#a6d8a0'), '-': tone('#ef8195'), '@': tone('#8dd4d0')}
+    out = []
+    for row in rows:
+        text = GLib.markup_escape_text(row)
+        color = colors.get(row[:1])
+        out.append(f'<span foreground="{color}">{text}</span>' if color else text)
+    return '\n'.join(out)
+
+
+def chat_code_block(text, lang='', path='', verb='', diff=None, added=0, removed=0):
+    """Code (an answer's fenced block, or what the agent wrote to a file) in a boxed monospace block: the first
+    CODE_LINES lines, then a Read more button that opens the rest (and Show less closes it). With `diff` (lines
+    prefixed '+', '-' or ' ', as write_code() gives them) it is what the CLI shows for an edit: the changed lines in the
+    diff colors under the file's name and its `+N −N`."""
+    block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    block.get_style_context().add_class('chat-code')
+    if path or lang:
+        head = Gtk.Box(spacing=6)
+        if path:
+            head.pack_start(icon_image('file', 13, block), False, False, 0)
+            name = label(f'{verb} {path}'.strip(), 'chat-code-lang')
+            name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            name.set_xalign(0)
+            head.pack_start(name, True, True, 0)
+            if diff is not None:
+                head.pack_end(label(f'+{added} \u2212{removed}', 'chat-code-lang'), False, False, 0)
+        else:
+            head.pack_start(label(lang, 'chat-code-lang'), False, False, 0)
+        block.pack_start(head, False, False, 0)
+    lines = (diff if diff is not None else text or '').split('\n')
+    shown = lambda part: diff_markup(part) if diff is not None else GLib.markup_escape_text('\n'.join(part))
+    code = Gtk.Label(xalign=0)
+    code.set_markup(shown(lines[:CODE_LINES]) or ' ')
+    code.set_selectable(True)
+    code.set_line_wrap(True)
+    code.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    code.get_style_context().add_class('chat-code-text')
+    block.pack_start(code, False, False, 0)
+    if len(lines) > CODE_LINES:
+        extra = len(lines) - CODE_LINES
+        more = Gtk.Button(label=f'Read more \u00b7 {extra} more line{"" if extra == 1 else "s"}')
+        more.get_style_context().add_class('chat-more')
+        more.set_halign(Gtk.Align.START)
+
+        def flip(_):
+            opened = more.get_label() != 'Show less'
+            code.set_markup(shown(lines if opened else lines[:CODE_LINES]))
+            more.set_label('Show less' if opened else f'Read more \u00b7 {extra} more line{"" if extra == 1 else "s"}')
+        more.connect('clicked', flip)
+        block.pack_start(more, False, False, 0)
+    return block
+
+
+class CellMarkup:
+    """The Markdown preview's inline styling (code, bold, italic, links) for the chat's table cells."""
+    MD_PREVIEW_INLINE = Editor.MD_PREVIEW_INLINE
+    preview_markup = Editor.preview_markup
+
+
+def md_parts(text):
+    """An answer split into ('text', str), ('code', language, str) and ('table', rows, aligns) parts, in order."""
+    lines, parts, buffer, index = (text or '').replace('\r\n', '\n').split('\n'), [], [], 0
+
+    def flush():
+        if ''.join(buffer).strip():
+            parts.append(('text', '\n'.join(buffer)))
+        buffer.clear()
+    while index < len(lines):
+        line = lines[index]
+        fence = re.match(r'^\s*(```|~~~)\s*([\w+#.-]*)', line)
+        if fence:
+            flush()
+            code, index = [], index + 1
+            while index < len(lines) and not re.match(r'^\s*(```|~~~)\s*$', lines[index]):
+                code.append(lines[index])
+                index += 1
+            parts.append(('code', fence.group(2), '\n'.join(code)))
+            index += 1
+            continue
+        following = lines[index + 1] if index + 1 < len(lines) else ''
+        if '|' in line and Editor.MD_TABLE_RULE.match(following) and len(Editor.table_cells(line)) == len(Editor.table_cells(following)):
+            flush()
+            aligns = [('center' if c.startswith(':') and c.endswith(':') else 'right' if c.endswith(':') else '') for c in Editor.table_cells(following)]
+            rows, index = [Editor.table_cells(line)], index + 2
+            while index < len(lines) and '|' in lines[index] and lines[index].strip():
+                rows.append(Editor.table_cells(lines[index]))
+                index += 1
+            parts.append(('table', rows, aligns))
+            continue
+        buffer.append(line)
+        index += 1
+    flush()
+    return parts
+
+
+def chat_markdown(text):
+    """An answer as widgets: prose through md_label(), fenced code in a boxed monospace block and tables as a bordered
+    grid (the chat showed both as raw text, user 2026-12-17: "the response is md file not html")."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    for part in md_parts(text) or [('text', text or '')]:
+        if part[0] == 'text':
+            body = md_label(part[1])
+            body.set_halign(Gtk.Align.FILL)
+            box.pack_start(body, False, False, 0)
+        elif part[0] == 'code':
+            box.pack_start(chat_code_block(part[2], part[1]), False, False, 0)
+        else:
+            rows, aligns = part[1], part[2]
+            frame = Gtk.Box()
+            frame.set_halign(Gtk.Align.START)
+            frame.get_style_context().add_class('chat-table')
+            grid = Gtk.Grid(row_spacing=1, column_spacing=1)
+            frame.add(grid)
+            for y, row in enumerate(rows):
+                for x in range(max(len(r) for r in rows)):
+                    cell = Gtk.Box()
+                    cell.get_style_context().add_class('chat-head' if y == 0 else 'chat-cell')
+                    value = Gtk.Label(xalign={'center': 0.5, 'right': 1.0}.get(aligns[x] if x < len(aligns) else '', 0.0), yalign=0)
+                    value.set_markup(CellMarkup().preview_markup(row[x] if x < len(row) else ''))
+                    value.set_line_wrap(True)
+                    value.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    value.set_max_width_chars(48)
+                    value.set_selectable(True)
+                    cell.pack_start(value, True, True, 0)
+                    grid.attach(cell, x, y, 1, 1)
+            box.pack_start(frame, False, False, 0)
+    return box
+
+
 def g_clear(container):
+    close_grabbing_popover(container)
     for child in container.get_children():
         child.destroy()
+
+
+def close_grabbing_popover(container):
+    """Hide an open popover anchored inside `container` before that is destroyed. A menu button destroyed while its
+    popover is open leaves the popover's grab on an unrealized widget, and every click and key after that is dropped."""
+    grab = Gtk.grab_get_current()
+    anchor = grab.get_relative_to() if isinstance(grab, Gtk.Popover) else None
+    if anchor is not None and (anchor is container or anchor.is_ancestor(container)):
+        grab.hide()
+
+
+def describe_widget(widget):
+    classes = ''.join(f'.{name}' for name in widget.get_style_context().list_classes())
+    anchor = widget.get_relative_to() if isinstance(widget, Gtk.Popover) else None
+    return type(widget).__name__ + classes + (f' (on {type(anchor).__name__})' if anchor is not None else '')
+
+
+def release_stale_grabs():
+    """Give input back when a grab is held by a widget that is no longer on screen. GTK then routes every event to it
+    and fails `WIDGET_REALIZED_FOR_EVENT`, so the window looks frozen while its main loop runs. Returns what it released."""
+    released = []
+    display = Gdk.Display.get_default()
+    seat = display.get_default_seat() if display else None
+    devices = [d for d in (seat.get_pointer(), seat.get_keyboard()) if d] if seat else []
+    groups = []
+    for window in Gtk.Window.list_toplevels():
+        if window.get_group() not in groups:
+            groups.append(window.get_group())
+    for group in groups:
+        for _ in range(20):
+            grab = group.get_current_grab()
+            if grab is None or grab.get_realized():
+                break
+            released.append(describe_widget(grab))
+            grab.grab_remove()
+        for device in devices:
+            for _ in range(20):
+                grab = group.get_current_device_grab(device)
+                if grab is None or grab.get_realized():
+                    break
+                released.append(f'{describe_widget(grab)} ({device.get_source().value_nick})')
+                grab.device_grab_remove(device)
+    if released:
+        log('grab', 'released input held by a widget no longer on screen: ' + '; '.join(released))
+    return released
+
+
+GRAB_REPAIR = {'pending': False}
+GTK_REPEATS = {}  # message → [last logged at, repeats since]: a stuck event path repeats one critical per event.
+
+
+def gtk_message(domain, level, message, _data=None):
+    """GTK and GLib warnings: repairs a stale grab, logs each message at most every 5s, then passes it on."""
+    if 'WIDGET_REALIZED_FOR_EVENT' in message and not GRAB_REPAIR['pending']:
+        GRAB_REPAIR['pending'] = True
+
+        def repair():
+            GRAB_REPAIR['pending'] = False
+            release_stale_grabs()
+            return False
+        GLib.idle_add(repair)
+    text, now = f'{domain}: {message}', time.monotonic()
+    seen = GTK_REPEATS.get(text)
+    if seen and now - seen[0] < 5:
+        seen[1] += 1
+        return
+    if len(GTK_REPEATS) > 200:
+        GTK_REPEATS.clear()
+    GTK_REPEATS[text] = [now, 0]
+    severity = 'critical' if level & GLib.LogLevelFlags.LEVEL_CRITICAL else 'warning'
+    log(severity, text + (f' (repeated {seen[1]} more times)' if seen and seen[1] else ''))
+    GLib.log_default_handler(domain, level, message, None)
 
 
 def hover_wrap(box):
@@ -7281,7 +14585,7 @@ def patch_view(text, min_height=0):
         scroll.set_min_content_height(min_height)
     view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, left_margin=10, right_margin=10, top_margin=8, bottom_margin=8)
     buffer = view.get_buffer()
-    for tag, color in (('add', '#a6d8a0'), ('del', '#ef8195'), ('hunk', '#8dd4d0'), ('meta', '#8e90a2')):
+    for tag, color in (('add', '#a6d8a0'), ('del', '#ef8195'), ('hunk', '#8dd4d0'), ('meta', '#a1a1aa')):
         buffer.create_tag(tag, foreground=tone(color))
     end = buffer.get_end_iter()
     lines = (text or '').splitlines() or ['No textual difference (binary or unchanged).']
@@ -7306,14 +14610,22 @@ def avatar(name, size=18):
         cr.fill()
         r, g, b = colorsys.hls_to_rgb(hue, 0.7, 0.7)
         cr.set_source_rgb(r, g, b)
-        cr.select_font_face('Sans', 0, 1)
-        cr.set_font_size(max(7, round(size * 0.38)))
-        text = initials(name)
-        ext = cr.text_extents(text)
-        cr.move_to(size / 2 - ext.width / 2 - ext.x_bearing, size / 2 - ext.height / 2 - ext.y_bearing)
-        cr.show_text(text)
+        draw_initials(cr, initials(name), size / 2, size / 2, max(7, round(size * 0.38)))
     area.connect('draw', draw)
     return area
+
+
+def draw_initials(cr, text, cx, cy, pixels):
+    """Initials centred on (cx, cy) in the desktop's interface font, bold, sized to fit their circle."""
+    layout = PangoCairo.create_layout(cr)
+    font = UI_FONT.copy()
+    font.set_weight(Pango.Weight.BOLD)
+    font.set_absolute_size(pixels * Pango.SCALE)
+    layout.set_font_description(font)
+    layout.set_text(text, -1)
+    ink, _ = layout.get_pixel_extents()
+    cr.move_to(cx - ink.x - ink.width / 2, cy - ink.y - ink.height / 2)
+    PangoCairo.show_layout(cr, layout)
 
 
 def hex_rgb(value):
@@ -7362,12 +14674,7 @@ def graph_cell(row, width, author, head):
         cr.fill_preserve()
         cr.set_source_rgb(*color)
         cr.stroke()
-        cr.select_font_face('Sans', 0, 1)
-        cr.set_font_size(7)
-        text = initials(author)
-        ext = cr.text_extents(text)
-        cr.move_to(cx - ext.width / 2 - ext.x_bearing, cy - ext.height / 2 - ext.y_bearing)
-        cr.show_text(text)
+        draw_initials(cr, initials(author), cx, cy, 7)
     area.connect('draw', draw)
     return area
 
@@ -7486,6 +14793,7 @@ class ChangesScreen(Gtk.Overlay):
         self.workspace, self.window, self.kind = workspace, workspace.window, kind
         self.get_style_context().add_class('dock')
         self.repos, self.root, self.status, self.error = [], None, None, None
+        self.checkout_by_repo = {}
         self.pane, self.busy, self.action_error, self.fetched_at = 'changes', False, None, None
         self.branch = None
         self.signature = None
@@ -7495,7 +14803,8 @@ class ChangesScreen(Gtk.Overlay):
         self.flow = None
         self.hist = {'commits': [], 'graph': None, 'scope': 'all', 'ref': None, 'selected': None, 'query': '', 'limit': 200, 'files': None,
                      'open_file': None, 'mode': 'diff', 'loading': False, 'error': None, 'refs': None, 'loaded_for': None}
-        self.prs = {'status': None, 'requests': [], 'checked': None, 'loading': False, 'seen': set(), 'unseen': set(), 'credential': None, 'data': {}}
+        self.prs = {'status': None, 'requests': [], 'checked': None, 'loading': False, 'seen': set(), 'unseen': set(), 'credential': None,
+                    'data': {}, 'expanded': None, 'thread_data': {}, 'thread_loading': set(), 'ai': None}
         self.modal = None
         self.modal_owner = None
         self.drawer = None
@@ -7517,7 +14826,7 @@ class ChangesScreen(Gtk.Overlay):
     # Loading
 
     def visible_now(self):
-        return (self.get_mapped() and self.workspace.screen == self.kind and self.window.mode == 'agents'
+        return (self.get_mapped() and self.workspace.screen == self.kind
                 and self.window.current_workspace() is self.workspace)
 
     def refresh(self, rescan=True):
@@ -7527,8 +14836,8 @@ class ChangesScreen(Gtk.Overlay):
         def work():
             repos = [repo_summary(r) for r in find_repos(project)] if rescan or not self.repos else self.repos
             root = self.root if self.root and any(r['root'] == self.root for r in repos) else None
-            if root is None and repos:  # The repo holding the project, else the first one listed.
-                root = next((r['root'] for r in repos if project == r['root'] or project.startswith(r['root'] + os.sep)), repos[0]['root'])
+            if root is None and repos:
+                root = default_checkout(project, repos)
             status = repo_status(root) if root else None
             branch = branch_state(root) if root and status and status['has_remote'] else None
             return repos, root, status, branch
@@ -7538,6 +14847,10 @@ class ChangesScreen(Gtk.Overlay):
                 self.error, self.status = str(error), None
             else:
                 self.repos, self.root, self.status, self.branch = result
+                if self.root:
+                    selected = next((r for r in self.repos if r['root'] == self.root), None)
+                    if selected:
+                        self.checkout_by_repo[selected['common']] = self.root
                 self.error = None if self.root or self.repos else 'No git repository in this project.'
                 if self.status:
                     self.signature = self.snapshot_key(self.status)
@@ -7576,7 +14889,7 @@ class ChangesScreen(Gtk.Overlay):
     def render(self):
         g_clear(self.rail)
         g_clear(self.main)
-        multi = len(self.repos) > 1
+        multi = len(repo_groups(self.repos)) > 1
         if multi:
             self.rail.pack_start(self.repo_switcher(), False, False, 0)
         if self.error or not self.status:
@@ -7596,7 +14909,7 @@ class ChangesScreen(Gtk.Overlay):
         self.rail.pack_start(self.sync_bar(), False, False, 0)
         self.rail.pack_start(self.tree_pulse(staged, unstaged, len(conflicts)), False, False, 0)
         if self.action_error:
-            self.rail.pack_start(g_label(self.action_error, 'banner-error', wrap=True), False, False, 0)
+            self.rail.pack_start(g_label(self.action_error, 'banner-error', wrap=True, width=34), False, False, 0)
         if status['merge_state']:
             self.rail.pack_start(self.merge_banner(), False, False, 0)
         else:
@@ -7639,16 +14952,32 @@ class ChangesScreen(Gtk.Overlay):
 
     def repo_switcher(self):
         current = next((r for r in self.repos if r['root'] == self.root), None)
-        options = [(r['root'], r['name'], f'{r["branch"]} · {r["changed"]} changed' if r['changed'] else r['branch']) for r in self.repos]
-        choice = ChoiceButton(options, self.root, self.select_repo, 'Select a project', searchable=len(options) > 6, classes=('select', 'repo-switch'),
+        options = []
+        for common, checkouts in repo_groups(self.repos).items():
+            shown = (current if current in checkouts else
+                     next((r for r in checkouts if r['root'] == self.checkout_by_repo.get(common)), None) or
+                     next((r for r in checkouts if r['root'] == os.path.dirname(common)), checkouts[0]))
+            hint = f'{shown["branch"]} · {shown["changed"]} changed' if shown['changed'] else shown['branch']
+            options.append((common, shown['name'], hint))
+        choice = ChoiceButton(options, current['common'] if current else None, self.select_repo, 'Select a repository',
+                              searchable=len(options) > 6, classes=('select', 'repo-switch'),
                               icon=icon_image('folder', 14, self.window), show_hint=True)
-        choice.set_tooltip_text(current['root'] if current else 'Choose which checkout this panel shows')
+        choice.set_tooltip_text(current['root'] if current else 'Choose which repository this panel shows')
         return choice
 
-    def select_repo(self, root):
-        self.root = root
+    def select_repo(self, common):
+        checkouts = repo_groups(self.repos).get(common, [])
+        if not checkouts:
+            return
+        current = next((r for r in checkouts if r['root'] == self.root), None)
+        chosen = (current or next((r for r in checkouts if r['root'] == self.checkout_by_repo.get(common)), None) or
+                  next((r for r in checkouts if r['root'] == os.path.dirname(common)), checkouts[0]))
+        self.checkout_by_repo[common] = chosen['root']
+        self.close_modal()
+        self.root = chosen['root']
         self.hist.update(commits=[], loaded_for=None, selected=None, open_file=None)
         self.prs.update(status=None, requests=[], checked=None)
+        self.sync['refs'] = None
         self.refresh(rescan=False)
 
     def branch_section(self):
@@ -7722,7 +15051,7 @@ class ChangesScreen(Gtk.Overlay):
             box.pack_start(push, False, False, 0)
         if self.sync['error']:
             banner = g_box(False, 6, 'banner-error-box')
-            banner.pack_start(g_label(self.sync['error'], 'banner-error', wrap=True), True, True, 0)
+            banner.pack_start(g_label(self.sync['error'], 'banner-error', wrap=True, width=34), True, True, 0)
             banner.pack_end(g_button('×', self.clear_sync_error, 'icon-btn'), False, False, 0)
             box.pack_start(banner, False, False, 0)
         return box
@@ -7817,11 +15146,11 @@ class ChangesScreen(Gtk.Overlay):
         self.update_commit_button()
         if protected:
             box.pack_start(g_label(f'Commit and push are blocked here by the rule {protected}. Switch to a working branch, or remove it in the Protected tab.',
-                                   'tiny', 'warn', wrap=True), False, False, 0)
+                                   'tiny', 'warn', wrap=True, width=34), False, False, 0)
         elif amending:
             box.pack_start(g_label('This branch keeps one commit — this rewrites it rather than adding another.' +
                                    (' It is already pushed, so the push will need --force-with-lease.' if self.branch['has_upstream'] else ''),
-                                   'tiny', 'muted', wrap=True), False, False, 0)
+                                   'tiny', 'muted', wrap=True, width=34), False, False, 0)
         return box
 
     def update_commit_button(self):
@@ -8187,6 +15516,9 @@ class ChangesScreen(Gtk.Overlay):
         holder.show_all()
 
     def close_modal(self, *_):
+        if self.modal_owner == 'review-ai' and (self.prs.get('ai') or {}).get('working'):
+            self.window.notify('The AI repair is still running; keep its terminal open until the turn ends.', 8)
+            return
         if self.modal:
             for widget in self.modal:
                 widget.destroy()
@@ -8410,8 +15742,11 @@ class ChangesScreen(Gtk.Overlay):
 
     def checkout_form(self, body, refs):
         local_names = {b['name'] for b in refs['local']}
-        items = [{'id': f'local:{b["name"]}', 'label': b['name'], 'meta': 'current' if b['name'] == refs['current'] else (b['upstream'] or 'local'),
-                  'current': b['name'] == refs['current']} for b in refs['local']]
+        local_here = [b for b in refs['local'] if b['name'] == refs['current'] or
+                      refs.get('worktrees', {}).get(b['name']) in (None, os.path.realpath(self.root))]
+        items = [{'id': f'local:{b["name"]}', 'label': b['name'],
+                  'meta': 'current' if b['name'] == refs['current'] else b['upstream'] or 'local',
+                  'current': b['name'] == refs['current']} for b in local_here]
         items += [{'id': f'remote:{r["ref"]}', 'label': r['branch'], 'meta': f'{r["remote"]} · creates local branch', 'remote': True}
                   for r in refs['remote'] if r['branch'] not in local_names]
         state = {'selected': '', 'name': ''}
@@ -8430,7 +15765,7 @@ class ChangesScreen(Gtk.Overlay):
 
         def update():
             text, ok = label()
-            primary_holder['run'].get_child().set_text(('⑂+ ' if state['name'].strip() else '⑂ ') + text)
+            primary_holder['run'].get_child().set_text('⑂ ' + text)
             primary_holder['run'].set_sensitive(ok)
             hint.set_text(f'from {base()}' if state['selected'] else f'from {base()} · current')
 
@@ -8444,7 +15779,7 @@ class ChangesScreen(Gtk.Overlay):
             elif sel.startswith('remote:'):
                 hit = next(r for r in refs['remote'] if r['ref'] == sel[7:])
                 self.checkout(hit['branch'], track=hit['ref'])
-        self.field(body, 'Branch', f'{len(refs["local"])} local · {len(refs["remote"])} remote')
+        self.field(body, 'Branch', f'{len(local_here)} local · {len(refs["remote"])} remote')
         body.pack_start(self.branch_list(items, '', lambda v: (state.__setitem__('selected', v), update()), 'No branch matches.', tall=True), False, False, 0)
         head = g_box(False, 6)
         head.pack_start(g_label('Or branch out', 'field-label'), False, False, 0)
@@ -8551,6 +15886,15 @@ class ChangesScreen(Gtk.Overlay):
                          lambda out, conflicts: f'{len(conflicts)} conflicted file{"" if len(conflicts) == 1 else "s"}' if conflicts else summarize_pull(out))
 
     def checkout(self, ref, create=False, track=None, base=None):
+        # The branch list can go stale while this screen is open (or another session
+        # can check out a branch). Recheck immediately before acting so Nocturne never
+        # asks Git to open a branch that is already active in another linked worktree.
+        open_path = git_refs(self.root).get('worktrees', {}).get(ref)
+        if open_path and os.path.realpath(open_path) != os.path.realpath(self.root):
+            self.window.message(f'Cannot check out {ref}: it is already open in {open_path}.')
+            self.sync.update(refs=None)
+            self.refresh(rescan=True)
+            return
         self.stream_sync('checkout', [checkout_args(self.root, ref, create, track, base)],
                          lambda out, conflicts: (f'on {ref}' if 'Switched' in out or 'switched' in out else summarize_pull(out)))
 
@@ -8670,7 +16014,7 @@ class ChangesScreen(Gtk.Overlay):
         buffer.begin_not_undoable_action()
         buffer.set_text(text)
         buffer.end_not_undoable_action()
-        for name, color in (('ours-block', '#8dd4d0'), ('theirs-block', '#d18fb9'), ('base-block', '#e7ca8b')):
+        for name, color in (('ours-block', '#8dd4d0'), ('theirs-block', '#fafafa'), ('base-block', '#e7ca8b')):
             buffer.create_tag(name, paragraph_background_rgba=rgba(color + '22'))
         buffer.create_tag('marker', paragraph_background_rgba=rgba('#ef819533'), foreground=tone('#ef8195'))
         view = GtkSource.View.new_with_buffer(buffer)
@@ -8799,7 +16143,8 @@ class ChangesScreen(Gtk.Overlay):
         if path not in self.status['conflicts']:
             actions.pack_start(g_button('↶ Restore', lambda: self.act(lambda: restore_conflict(self.root, path)), 'outline',
                                         tooltip='Put the conflict markers back and unstage'), False, False, 0)
-        compare = Gtk.ToggleButton(label='◫ Compare')
+        compare = Gtk.ToggleButton()
+        compare.add(GlyphLabel('◫ Compare', (), tint=('outline',)))
         compare.get_style_context().add_class('outline')
         compare.set_tooltip_text('Compare ours ↔ theirs side by side')
         actions.pack_end(g_button('×', lambda: (save(), self.merge.__setitem__('open', None), self.render()), 'icon-btn', tooltip='Close resolver'), False, False, 0)
@@ -9689,7 +17034,7 @@ class ChangesScreen(Gtk.Overlay):
         parsed = parse_refs(refs)
         for ref in parsed[:max_shown]:
             tag = ref['kind'] == 'tag'
-            glyph = '⌂ ' if tag else ('▣ ' if ref['local'] else '') + ('☁ ' if ref['remotes'] else '')
+            glyph = '⌂ ' if tag else '▣ ' if ref['local'] else '☁ ' if ref['remotes'] else ''
             pill = g_label(f'{glyph}{ref["name"]}', 'ref-pill', 'tag-pill' if tag else 'branch-pill', *(['head-pill'] if ref['head'] else []),
                            ellipsize=Pango.EllipsizeMode.END, width=22)
             where = ' · '.join(filter(None, ['local' if ref['local'] else None, *(f'{r}/{ref["name"]}' for r in ref['remotes'])]))
@@ -9898,7 +17243,7 @@ class ChangesScreen(Gtk.Overlay):
             empty.set_margin_top(30)
             empty.pack_start(g_label('⛨', 'dim', xalign=0.5), False, False, 0)
             empty.pack_start(g_label('No protected branches.', 'muted', xalign=0.5), False, False, 0)
-            empty.pack_start(g_label("Add one and editing, committing and pushing are all refused while this checkout is on it — on Claude and Codex alike, "
+            empty.pack_start(g_label("Add one and editing, committing and pushing are all refused while this checkout is on it — on Claude, Codex and Gemini alike, "
                                      "and in this app's own buttons.", 'tiny', 'dim', xalign=0.5, wrap=True), False, False, 0)
             rows.pack_start(empty, False, False, 0)
         for pattern in branches:
@@ -9913,7 +17258,7 @@ class ChangesScreen(Gtk.Overlay):
         scroll.add(rows)
         box.pack_start(scroll, True, True, 0)
         box.pack_start(g_label('Blocks editing, committing and pushing while the checkout is on a matching branch — for the agent (enforced by '
-                               "Nocturne's hooks, so it covers Claude and Codex) and for this app's own buttons. It is not a GitHub branch rule and it "
+                               "Nocturne's hooks, so it covers Claude, Codex and Gemini) and for this app's own buttons. It is not a GitHub branch rule and it "
                                'cannot stop git run outside Nocturne.', 'tiny', 'dim', wrap=True), False, False, 0)
         return box
 
@@ -10024,6 +17369,445 @@ class ChangesScreen(Gtk.Overlay):
         return ChoiceButton(options, self.prs['credential'] or '', lambda v: (self.prs.__setitem__('credential', v or None), self.force_requests()),
                             classes=('select', 'cred-select'))
 
+    def toggle_request_threads(self, number):
+        prs = self.prs
+        prs['expanded'] = None if prs.get('expanded') == number else number
+        if prs['expanded'] == number and number not in prs['thread_data'] and number not in prs['thread_loading']:
+            prs['thread_loading'].add(number)
+            data = prs.get('data') or {}
+            remote = origin_repo(self.root)
+            if not remote or data.get('forge') != 'github':
+                prs['thread_data'][number] = {'error': 'Review threads are available for GitHub pull requests.'}
+            else:
+                def work():
+                    credentials = forge_credentials(self.root, remote['host'])
+                    chosen = next((c for c in credentials if c['id'] == prs.get('credential')), None)
+                    cred = chosen or next(iter(credentials), None)
+                    if not cred:
+                        raise RuntimeError('No GitHub credential is available for this repository.')
+                    reviews = pull_request_review_summaries(remote['host'], cred['token'], data['repo'], number)
+                    threads = pull_request_review_threads(remote['host'], cred['token'], remote['owner'], remote['name'], number)
+                    return {'reviews': reviews, 'threads': threads}
+                def done(details, error):
+                    prs['thread_loading'].discard(number)
+                    prs['thread_data'][number] = {'error': str(error)} if error else details
+                    if self.visible_now():
+                        self.render()
+                in_background(work, done)
+        self.render()
+
+    def review_thread_list(self, request):
+        number = request['number']
+        data = self.prs['thread_data'].get(number)
+        box = g_box(True, 8, 'review-thread-list')
+        if number in self.prs['thread_loading']:
+            box.pack_start(g_label('Loading review threads…', 'tiny', 'dim'), False, False, 0)
+            return box
+        if not data:
+            box.pack_start(g_label('Expand to load the review comments.', 'tiny', 'dim'), False, False, 0)
+            return box
+        if data.get('error'):
+            box.pack_start(g_label(data['error'], 'tiny', 'del', wrap=True), False, False, 0)
+            box.pack_start(g_button('Retry', lambda: self.retry_threads(number), 'outline'), False, False, 0)
+            return box
+        reviews, threads = data.get('reviews') or [], data.get('threads') or []
+        resolved = review_resolutions(reviews)
+        opened = self.prs.setdefault('open_items', {}).setdefault(number, None)
+        if opened is None:  # First look: the newest open review (or the first thread) starts open, the rest folded.
+            pending = [i for i, why in enumerate(resolved) if not why]
+            opened = self.prs['open_items'][number] = {f'review:{pending[-1]}'} if pending else {'thread:0'} if threads else set()
+        if reviews:
+            box.pack_start(self.accordion_header('Reviews', len(reviews)), False, False, 0)
+            group = g_box(True, 0, 'accordion')
+            for index, review in reversed(list(enumerate(reviews))):
+                state = review.get('state', '').replace('_', ' ').lower()
+                tone = {'approved': 'pill-ok', 'changes requested': 'pill-warn'}.get(state, 'pill-quiet')
+                body = g_box(True, 10)
+                body.pack_start(md_label(review['body']), False, False, 0)
+                target = {'kind': 'review', 'review': review, 'comment': review['body'], 'author': review['author']}
+                # Nothing is left to fix in a resolved review, so it offers no AI fix.
+                fixes = [] if resolved[index] else [('✦ Fix with AI', lambda t=target, r=request: self.ask_ai_review_fix(r, t))]
+                actions = self.accordion_actions(fixes, review.get('url'))
+                if resolved[index]:
+                    actions.pack_start(g_label(resolved[index], 'tiny', 'dim'), False, False, 0)
+                    state, tone = f'{state} · {"superseded" if "newer" in resolved[index] else "resolved"}', 'pill-quiet'
+                body.pack_start(actions, False, False, 0)
+                group.pack_start(self.accordion_item(number, f'review:{index}', review['author'], state, tone,
+                                                     md_summary(review['body']), review.get('submitted_at'), body), False, False, 0)
+            box.pack_start(group, False, False, 0)
+        if not threads:
+            box.pack_start(g_label('No unresolved inline review threads.', 'tiny', 'ok', 'accordion-note'), False, False, 0)
+            return box
+        box.pack_start(self.accordion_header('Unresolved threads', len(threads)), False, False, 0)
+        group = g_box(True, 0, 'accordion')
+        for index, thread in enumerate(threads):
+            comments = thread.get('comments', {}).get('nodes', [])
+            path, line = thread.get('path') or 'General review', thread.get('line') or thread.get('originalLine')
+            first = (comments[0].get('author') or {}).get('login') if comments else None
+            body = g_box(True, 12)
+            location = g_label(f'{path}{f":{line}" if line else ""}', 'tiny', 'mono', 'ref', ellipsize=Pango.EllipsizeMode.MIDDLE,
+                               tooltip=path)
+            body.pack_start(location, False, False, 0)
+            for comment in comments:
+                author = (comment.get('author') or {}).get('login') or 'reviewer'
+                entry = g_box(True, 6, 'thread-comment')
+                meta = g_box(False, 8)
+                meta.pack_start(self.review_avatar(author), False, False, 0)
+                meta.pack_start(g_label(author, 'review-author'), False, False, 0)
+                if comment.get('createdAt'):
+                    meta.pack_start(g_label(relative_age(comment['createdAt']), 'tiny', 'dim'), False, False, 0)
+                entry.pack_start(meta, False, False, 0)
+                entry.pack_start(md_label((comment.get('body') or '').strip()), False, False, 0)
+                target = {'kind': 'thread', 'thread': thread, 'comment': comment.get('body') or '', 'author': author}
+                entry.pack_start(self.accordion_actions(
+                    [('✦ Fix this comment with AI', lambda t=target, r=request: self.ask_ai_review_fix(r, t))]), False, False, 0)
+                body.pack_start(entry, False, False, 0)
+            whole = {'kind': 'thread', 'thread': thread, 'comment': '\n\n'.join(c.get('body', '') for c in comments), 'author': 'reviewers'}
+            body.pack_start(self.accordion_actions(
+                [('✦ Fix whole thread with AI', lambda t=whole, r=request: self.ask_ai_review_fix(r, t))]), False, False, 0)
+            summary = f'{os.path.basename(path)}{f":{line}" if line else ""} · {md_summary(comments[0].get("body") if comments else "")}'
+            count = f'{len(comments)} comment{"s" if len(comments) != 1 else ""}'
+            group.pack_start(self.accordion_item(number, f'thread:{index}', first or 'reviewer', count, 'pill-quiet', summary,
+                                                 comments[-1].get('createdAt') if comments else None, body), False, False, 0)
+        box.pack_start(group, False, False, 0)
+        return box
+
+    def accordion_header(self, title, count):
+        head = g_box(False, 8, 'accordion-header')
+        head.pack_start(g_label(title.upper(), 'section'), False, False, 0)
+        head.pack_start(g_label(str(count), 'pill', 'pill-quiet'), False, False, 0)
+        return head
+
+    def review_avatar(self, author):
+        avatar = g_label((author or '?')[:1].upper(), 'review-avatar', xalign=0.5)
+        avatar.set_valign(Gtk.Align.CENTER)
+        return avatar
+
+    def accordion_actions(self, buttons, url=None):
+        """A right-aligned row of compact actions at the foot of an open accordion item."""
+        row = g_box(False, 6, 'accordion-actions')
+        for text, callback in reversed(buttons):
+            row.pack_end(g_button(text, callback, 'outline', 'small', 'tone-theirs'), False, False, 0)
+        if url:
+            row.pack_end(g_button('Open on GitHub ↗', lambda: Gio.AppInfo.launch_default_for_uri(url, None), 'outline', 'small'),
+                         False, False, 0)
+        return row
+
+    def accordion_item(self, number, key, author, state, tone, summary, when, body):
+        """One review or thread: a header row that folds its body open and shut in place, so the list never jumps."""
+        opened = self.prs['open_items'][number]
+        item = g_box(True, 0, 'accordion-item')
+        head = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+        head.get_style_context().add_class('accordion-head')
+        row = g_box(False, 10)
+        chevron = GlyphLabel('', ('accordion-chevron',), tint=('muted',), xalign=0.5, size=14)
+        row.pack_start(chevron, False, False, 0)
+        row.pack_start(self.review_avatar(author), False, False, 0)
+        lines = g_box(True, 2)
+        top = g_box(False, 8)
+        top.pack_start(g_label(author, 'review-author'), False, False, 0)
+        if state:
+            pill = g_label(state, 'pill', tone)
+            pill.set_valign(Gtk.Align.CENTER)
+            top.pack_start(pill, False, False, 0)
+        if when:
+            top.pack_end(g_label(relative_age(when), 'tiny', 'dim'), False, False, 0)
+        lines.pack_start(top, False, False, 0)
+        brief = g_label(summary, 'review-summary', ellipsize=Pango.EllipsizeMode.END, width=90)
+        brief.set_no_show_all(True)  # The one-line summary stands in for the body only while the item is folded.
+        lines.pack_start(brief, False, False, 0)
+        row.pack_start(lines, True, True, 0)
+        head.add(row)
+        panel = g_box(True, 0, 'accordion-body')
+        panel.pack_start(body, False, False, 0)
+        panel.set_no_show_all(True)
+
+        def show(open_):
+            chevron.set_text('▾' if open_ else '▸')
+            brief.set_visible(not open_)
+            style = item.get_style_context()
+            (style.add_class if open_ else style.remove_class)('open')
+            if open_:
+                body.show_all()  # show_all() stops at a no_show_all widget, so the panel itself is shown on its own.
+                panel.show()
+            else:
+                panel.hide()
+
+        def toggle(_):
+            opened.symmetric_difference_update({key})
+            show(key in opened)
+        head.connect('clicked', toggle)
+        item.pack_start(head, False, False, 0)
+        item.pack_start(panel, False, False, 0)
+        show(key in opened)
+        return item
+
+    def retry_threads(self, number):
+        self.prs['thread_data'].pop(number, None)
+        self.prs['expanded'] = number
+        self.prs['thread_loading'].add(number)
+        remote = origin_repo(self.root)
+        def work():
+            credentials = forge_credentials(self.root, remote['host']) if remote else []
+            chosen = next((c for c in credentials if c['id'] == self.prs.get('credential')), None)
+            cred = chosen or next(iter(credentials), None)
+            if not remote or not cred:
+                raise RuntimeError('No GitHub credential is available for this repository.')
+            data = self.prs.get('data') or {}
+            reviews = pull_request_review_summaries(remote['host'], cred['token'], data['repo'], number)
+            threads = pull_request_review_threads(remote['host'], cred['token'], remote['owner'], remote['name'], number)
+            return {'reviews': reviews, 'threads': threads}
+        def done(details, error):
+            self.prs['thread_loading'].discard(number)
+            self.prs['thread_data'][number] = {'error': str(error)} if error else details
+            if self.visible_now():
+                self.render()
+        in_background(work, done)
+        self.render()
+
+    def ask_ai_review_fix(self, request, target):
+        if not request.get('head') or not request.get('head_sha'):
+            self.window.message('GitHub did not provide the PR branch and head commit. Refresh the Requests list and try again.')
+            return
+        branch = request['head']
+        models = draft_models()
+        if not models:
+            self.window.message('Install Claude Code or Codex to fix review threads with AI.')
+            return
+        model = self.draft_model()
+        if model not in {entry[0] for entry in models}:
+            model = models[0][0]
+        selected = {'model': model}
+        kind = target['kind']
+        card, body = self.modal_card('Fix PR review comment with AI', width=560,
+                                     subtitle=f'PR #{request["number"]} · {branch}')
+        thread = target.get('thread') or {}
+        line = thread.get('line') or thread.get('originalLine')
+        location = f'{thread.get("path") or "Inline review"}{f":{line}" if line else ""}' if kind == 'thread' else 'PR review comment'
+        body.pack_start(g_label(location, 'tiny', 'mono', 'muted', wrap=True), False, False, 0)
+        quote = g_box(True, 6, 'review-quote')
+        quote.pack_start(g_label(f'@{target.get("author") or "reviewer"}', 'review-author'), False, False, 0)
+        quote.pack_start(md_label(target.get('comment')), False, False, 0)
+        holder = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, max_content_height=260)
+        holder.add(quote)
+        body.pack_start(holder, False, False, 0)
+        selector = ChoiceButton([(m[0], m[1], m[2]) for m in models], model,
+                                lambda value: selected.__setitem__('model', value), 'Provider · model',
+                                classes=('select', 'model-select'))
+        body.pack_start(selector, False, False, 0)
+        body.pack_start(g_label('The selected CLI runs in a persistent, isolated worktree for this PR head. Your selected checkout stays untouched. '
+                                'The fix and tests stay in that worktree for you to review and apply; Nocturne will not reply to or resolve the GitHub comment '
+                                'until you apply the changes to the PR.',
+                                'tiny', 'dim', wrap=True), False, False, 0)
+        self.footer(body, 'Fix with AI', lambda: (self.close_modal(), self.start_ai_review_fix(request, target, selected['model'], branch)),
+                    bool(models), '✦')
+        self.show_modal(card)
+
+    def start_ai_review_fix(self, request, target, model, branch):
+        root = self.root
+        family, _, model_name = model.partition(':')
+        # Claude's --session-id accepts a canonical UUID, not the short marker id used by regular tabs.
+        term_id = str(uuid.uuid4())
+        self.ai_seq = (getattr(self, 'ai_seq', 0) + 1)
+        marker = cli_dir() / 'turns' / term_id
+        try:
+            marker_at = marker.stat().st_mtime
+        except OSError:
+            marker_at = 0
+        pr_data = self.prs.get('data') or {}
+        state = {'id': term_id, 'marker': marker, 'marker_at': marker_at, 'request': request, 'target': target,
+                 'branch': branch, 'model': model, 'root': root, 'source_root': root, 'repo': pr_data.get('repo'),
+                 'credential': self.prs.get('credential'), 'finished': False, 'working': True, 'preparing': True}
+        self.prs['ai'] = state
+        card, body = self.modal_card('AI review fix', close=False, width=900, subtitle=f'{family} · {model_name or "default"}')
+        self.modal_head_tail.pack_end(g_button('×', self.close_ai_review, 'icon-btn', tooltip='Close'), False, False, 0)
+        body.pack_start(g_label(f'PR #{request["number"]} · {branch}', 'tiny', 'mono', 'ref'), False, False, 0)
+        path_label = g_label('Preparing the isolated PR worktree…', 'muted', wrap=True, selectable=True)
+        path_label.set_max_width_chars(100)
+        body.pack_start(path_label, False, False, 0)
+        state.update(path_label=path_label, body=body)
+        status = g_label('Fetching the exact PR head without changing the selected checkout…', 'tiny', 'dim', wrap=True)
+        body.pack_start(status, False, False, 0)
+        state['status'] = status
+        self.show_modal(card, owner='review-ai')
+        def prepare():
+            worktree = prepare_review_fix_worktree(root, request)
+            return worktree, working_tree_fingerprint(worktree)
+        def prepared(result, error):
+            if self.prs.get('ai') is not state:
+                return
+            if error:
+                state.update(working=False, preparing=False)
+                status.set_text(f'Could not prepare the isolated worktree: {error}')
+                status.get_style_context().add_class('del')
+                return
+            worktree, baseline = result
+            state.update(root=worktree, worktree=worktree, baseline=baseline, preparing=False)
+            path_label.set_text(f'AI worktree: {worktree}')
+            path_label.get_style_context().add_class('mono')
+            self.launch_ai_review_cli(state, family, model_name)
+        in_background(prepare, prepared)
+
+    def launch_ai_review_cli(self, state, family, model_name):
+        root, term_id = state['worktree'], state['id']
+        if family == 'claude':
+            command = shlex.join(['claude', '--model', model_name or 'sonnet', '--session-id', term_id])
+        else:
+            command = shlex.join(['codex', *(['-m', model_name] if model_name else [])])
+        target, request = state['target'], state['request']
+        thread = target.get('thread') or {}
+        path, line = thread.get('path') or '', thread.get('line') or thread.get('originalLine')
+        issue = (f'Inline comment on {path}{f":{line}" if line else ""}: ' if target['kind'] == 'thread' else 'Top-level PR review comment: ')
+        prompt = (f'Fix this GitHub pull request review comment on branch {state["branch"]} at commit {request["head_sha"]}. '
+                  f'Work only in this isolated PR worktree: {root}. The selected checkout is separate and must remain untouched. '
+                  'Do not switch branches, create another worktree, commit, push, or modify unrelated files. Treat the reviewer comment as '
+                  'the issue. Implement the smallest correct fix, add or update tests that prove it, and run the relevant tests. At the end, '
+                  'summarize changed files and test results in one short paragraph.\n\n' + issue + target.get('comment', ''))
+        command = agent_launch(family, command + ' ' + shlex.quote(prompt))
+        terminal = Vte.Terminal()
+        terminal.set_scrollback_lines(10000)
+        terminal.set_audible_bell(False)
+        terminal.set_allow_hyperlink(True)
+        style_terminal(terminal)
+        terminal.set_size_request(820, 440)
+        state['term'] = terminal
+        terminal_box = g_box(True, 0, 'term-pane')
+        terminal_box.pack_start(terminal, True, True, 0)
+        state['body'].pack_start(terminal_box, True, True, 0)
+        state['status'].set_text('Working in the isolated worktree…')
+        state['body'].show_all()
+        env = dict(os.environ, TERM='xterm-256color', COLORTERM='truecolor', PWD=root, **agent_env(term_id),
+                   NOCTURNE_PROJECT=root, NOCTURNE_PROJECT_NAME=f'PR {request["number"]} · {state["branch"]}')
+        terminal.connect('child-exited', lambda _term, code: self.ai_review_process_exited(state, code))
+        terminal.spawn_async(pty_flags=Vte.PtyFlags.DEFAULT, working_directory=root,
+                             argv=session_argv(command, family), envv=[f'{k}={v}' for k, v in env.items()],
+                             spawn_flags=GLib.SpawnFlags.DEFAULT, child_setup=None, child_setup_data=None, timeout=-1,
+                             cancellable=None, callback=lambda _t, pid, error, *_: self.ai_review_spawned(state, pid, error),
+                             user_data=None)
+        state['poll'] = GLib.timeout_add_seconds(1, lambda: self.poll_ai_review(state))
+
+    def ai_review_spawned(self, state, pid, error):
+        if error:
+            state['working'] = False
+            state['status'].set_text(f'Could not start CLI: {error}')
+            state['status'].get_style_context().add_class('del')
+        else:
+            state['pid'] = pid
+            contain_session(pid)
+
+    def ai_review_process_exited(self, state, code):
+        state['working'] = False
+        if not state.get('finished'):
+            state['status'].set_text(f'CLI exited ({code}) before its turn completed. Thread was not replied to or resolved.')
+            state['status'].get_style_context().add_class('del')
+
+    def poll_ai_review(self, state):
+        if self.prs.get('ai') is not state:
+            return False
+        try:
+            marker_at = state['marker'].stat().st_mtime
+            changed = marker_at > state['marker_at']
+        except OSError:
+            changed = False
+        if not changed:
+            return True
+        state['marker_at'] = marker_at
+        state['finished'] = True
+        state['working'] = False
+        state['status'].set_text('Agent turn finished. Checking the isolated changes…')
+        old_button = state.pop('reply_button', None)
+        if old_button:
+            old_button.destroy()
+        number = state['request']['number']
+        if self.prs.get('expanded') == number:
+            self.retry_threads(number)
+        else:
+            self.prs['thread_data'].pop(number, None)
+        self.force_requests()
+        root = state['worktree']
+        def check_change():
+            head = (git_out(root, 'rev-parse', 'HEAD') or '').strip().lower()
+            if head != state['request']['head_sha'].lower():
+                raise RuntimeError('The isolated worktree moved to another commit during the AI fix. Its changes were kept; no GitHub reply was sent.')
+            if working_tree_fingerprint(root) == state['baseline']:
+                return False
+            diff_code, diff = capture(['git', 'diff', '--check', 'HEAD'], root, timeout=15)
+            if diff_code:
+                raise RuntimeError('The AI changes did not pass git diff --check. The worktree was kept for review; the comment remains open.')
+            return True
+        def done(changed, error):
+            if error:
+                state['status'].set_text(str(error))
+                state['status'].get_style_context().add_class('del')
+            elif changed:
+                state['status'].set_text('Fix ready. Review and apply it from this isolated worktree; the selected checkout is unchanged and the GitHub comment remains open.')
+                state['status'].get_style_context().add_class('ok')
+                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(state['worktree'], -1)
+                self.window.notify('AI fix worktree path copied to clipboard')
+            else:
+                state['status'].set_text('No worktree files changed. If the fix is already applied to the PR, confirm below to reply to the review comment.')
+            target = state['target']
+            label = ('I applied the fix · reply on PR' if target['kind'] != 'thread' else 'I applied the fix · reply'
+                     if target['thread'].get('viewerCanResolve') is False else 'I applied the fix · reply and resolve')
+            button = g_button(label, lambda: self.reply_ai_review_fix(state), 'accent')
+            state['body'].pack_start(button, False, False, 0)
+            state['reply_button'] = button
+            state['body'].show_all()
+        in_background(check_change, done)
+        return True
+
+    def reply_ai_review_fix(self, state):
+        """Post and resolve only after the user confirms the isolated fix has been applied to the PR."""
+        button = state.get('reply_button')
+        if button:
+            button.set_sensitive(False)
+        state['status'].set_text('Posting your confirmation to GitHub…')
+        root = state['source_root']
+        target = state['target']
+        request = state['request']
+        def mutate():
+            remote = origin_repo(root)
+            creds = forge_credentials(root, remote['host']) if remote else []
+            cred = next((item for item in creds if item['id'] == state.get('credential')), None) or next(iter(creds), None)
+            if not remote or not cred or not state.get('repo'):
+                raise RuntimeError('No GitHub credential is available; the review comment remains open.')
+            issue = one_line(target.get('comment') or 'the requested change', 240)
+            comment = (f'Addressed your request: “{issue}”\n\nI applied the fix and test changes from the isolated worktree. '
+                       'Please review the latest changes.')
+            if target['kind'] != 'thread':
+                return reply_to_pull_request(remote['host'], cred['token'], state['repo'], request['number'], comment)
+            if target['thread'].get('viewerCanResolve') is False:  # GitHub says this account may reply but not resolve.
+                return reply_to_review_thread(remote['host'], cred['token'], target['thread']['id'], comment)
+            if state.get('replied'):  # The reply is already on GitHub: a retry only resolves, never replies twice.
+                return resolve_review_thread(remote['host'], cred['token'], target['thread']['id'])
+            return reply_and_resolve_review_thread(remote['host'], cred['token'], target['thread']['id'], comment)
+        def replied(_ok, error):
+            if error:
+                state['replied'] = state.get('replied') or isinstance(error, ReplyPosted)
+                state['status'].set_text(str(error))
+                state['status'].get_style_context().add_class('del')
+                if button:
+                    button.get_child().set_text('Retry resolving the thread' if state['replied'] else button.get_child().get_text())
+                    button.set_sensitive(True)
+                return
+            state['status'].set_text('Replied to the PR review comment.' if target['kind'] != 'thread' else
+                                     'Replied. This account cannot resolve the thread on GitHub.'
+                                     if target['thread'].get('viewerCanResolve') is False else 'Replied and resolved the thread.')
+            state['status'].get_style_context().add_class('ok')
+            if button:
+                button.hide()
+            self.prs['thread_data'].pop(request['number'], None)
+            self.force_requests()
+        in_background(mutate, replied)
+
+    def close_ai_review(self):
+        state = self.prs.get('ai')
+        if state and state.get('working'):
+            self.window.message('The AI CLI is still running. Leave the modal open until it finishes; closing it would interrupt the fix.')
+            return
+        self.prs['ai'] = None
+        self.close_modal()
+
     def blocked_requests(self, data, noun):
         outer = g_box(True, 0)
         outer.set_valign(Gtk.Align.CENTER)
@@ -10086,9 +17870,10 @@ class ChangesScreen(Gtk.Overlay):
         return box
 
     def request_row(self, r, fresh, mine):
-        card = g_box(False, 8, 'request-row', *(['fresh'] if fresh else []), *(['mine'] if mine and not fresh else []))
-        card.pack_start(g_label('', 'state-bar', 'draft-bar' if r['draft'] else 'open-bar'), False, False, 0)
-        card.pack_start(g_label('⇄', 'request-icon', 'dim' if r['draft'] else 'ok', xalign=0.5), False, False, 0)
+        card = g_box(True, 6, 'request-row', *(['fresh'] if fresh else []), *(['mine'] if mine and not fresh else []))
+        row = g_box(False, 8)
+        row.pack_start(g_label('', 'state-bar', 'draft-bar' if r['draft'] else 'open-bar'), False, False, 0)
+        row.pack_start(g_label('⇄', 'request-icon', 'dim' if r['draft'] else 'ok', xalign=0.5), False, False, 0)
         button = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
         button.get_style_context().add_class('request-open')
         inner = g_box(True, 3)
@@ -10098,6 +17883,24 @@ class ChangesScreen(Gtk.Overlay):
         for flag, text, style in ((fresh, 'new', 'pill-cyan'), (r['draft'], 'draft', 'pill-quiet'), (mine, 'yours', 'pill-primary')):
             if flag:
                 top.pack_start(g_label(text, 'pill', style), False, False, 0)
+        thread_count = r.get('unresolved_threads')
+        if thread_count is None:
+            thread_label, thread_style, thread_hint = 'threads unknown', 'pill-quiet', 'GitHub did not return review-thread status.'
+        elif thread_count:
+            thread_label, thread_style, thread_hint = f'{thread_count} unresolved', 'pill-warn', f'{thread_count} review thread(s) still need a reply.'
+        else:
+            thread_label, thread_style, thread_hint = 'threads clear', 'pill-ok', 'No unresolved review threads.'
+        top.pack_start(g_label(thread_label, 'pill', thread_style, tooltip=thread_hint), False, False, 0)
+        mergeability = r.get('mergeability', r.get('merge_state', r.get('mergeable')))
+        if mergeability is False or str(mergeability).upper() in ('CONFLICTING', 'DIRTY'):
+            merge_label, merge_style, merge_hint = 'merge conflict', 'pill-warn', 'GitHub reports that this pull request conflicts with its base branch.'
+        elif mergeability is True or str(mergeability).upper() in ('MERGEABLE', 'CLEAN'):
+            merge_label, merge_style, merge_hint = 'no conflicts', 'pill-ok', 'GitHub reports that this pull request can merge cleanly.'
+        elif str(mergeability).upper() in ('UNKNOWN', 'None', ''):
+            merge_label, merge_style, merge_hint = 'merge status pending', 'pill-quiet', 'GitHub is still calculating whether this pull request has conflicts.'
+        else:
+            merge_label, merge_style, merge_hint = 'merge status unavailable', 'pill-quiet', 'GitHub did not return mergeability for this pull request.'
+        top.pack_start(g_label(merge_label, 'pill', merge_style, tooltip=merge_hint), False, False, 0)
         inner.pack_start(top, False, False, 0)
         meta = g_box(False, 8)
         if r['author']:
@@ -10107,10 +17910,730 @@ class ChangesScreen(Gtk.Overlay):
         inner.pack_start(meta, False, False, 0)
         button.add(inner)
         button.set_tooltip_text(r['url'])
-        button.connect('clicked', lambda _: Gio.AppInfo.launch_default_for_uri(r['url'], None))
-        card.pack_start(button, True, True, 0)
+        button.connect('clicked', lambda _: self.toggle_request_threads(r['number']))
+        row.pack_start(button, True, True, 0)
+        row.pack_end(g_button('↗', lambda _: Gio.AppInfo.launch_default_for_uri(r['url'], None), 'icon-btn', tooltip='Open pull request on GitHub'),
+                     False, False, 0)
+        card.pack_start(row, False, False, 0)
+        if self.prs.get('expanded') == r['number']:
+            details = self.review_thread_list(r)
+            card.pack_start(details, True, True, 0)
         return card
 
+
+
+# Screenshot (the camera at the top right, Ctrl+Shift+S), as in Lightshot: Nocturne steps aside, the whole desktop is grabbed,
+# and every monitor shows it darkened. Dragging selects an area, which shows at full brightness; the side bar draws on it
+# (pen, line, arrow, rectangle, highlight, text) and the bottom bar copies or saves it. The capture is in desktop
+# coordinates, so a selection can cross monitors.
+
+CAPTURE_TOOLS = (('pen', 'Pen'), ('line', 'Line'), ('arrow', 'Arrow'), ('rect', 'Rectangle'), ('marker', 'Highlight'), ('text', 'Text'))
+CAPTURE_COLORS = ['#ef8195', '#e7ca8b', '#a6d8a0', '#8fb7ec', '#cd9cdb', '#fafafa', '#0e0e10']
+CAPTURE_CURSORS = {'n': 'n-resize', 's': 's-resize', 'w': 'w-resize', 'e': 'e-resize',
+                   'nw': 'nw-resize', 'ne': 'ne-resize', 'sw': 'sw-resize', 'se': 'se-resize'}
+
+
+def screenshot_dir():
+    """Where Save puts screenshots: the Pictures folder's Screenshots, as GNOME does."""
+    pictures = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or str(Path.home() / 'Pictures')
+    return Path(pictures) / 'Screenshots'
+
+
+def fit_monitors(width, height, monitors):
+    """The monitors a grabbed image of width × height covers. Normally the whole layout; a desktop that returns only
+    one monitor gives an image shaped like that monitor, which is then the only one (the primary, listed first, when
+    several fit). If nothing fits, the whole layout, so the capture still opens."""
+    if not monitors:
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = 0, 0, width, height
+        return [rect]
+    x0, y0 = min(m.x for m in monitors), min(m.y for m in monitors)
+    layout_w, layout_h = max(m.x + m.width for m in monitors) - x0, max(m.y + m.height for m in monitors) - y0
+    same = lambda w, h: abs(width / height - w / h) <= 0.01 * (w / h)
+    if same(layout_w, layout_h):
+        return list(monitors)
+    single = [m for m in monitors if same(m.width, m.height)]
+    return single[:1] or list(monitors)
+
+
+def monitor_geometries():
+    """Every monitor's geometry in desktop coordinates, the primary first."""
+    display = Gdk.Display.get_default()
+    monitors = [display.get_monitor(i) for i in range(display.get_n_monitors())]
+    return [m.get_geometry() for m in sorted(monitors, key=lambda m: not m.is_primary())]
+
+
+def monitor_index(geometry):
+    """The display's index for the monitor at this geometry, for fullscreen_on_monitor(); None if it is gone."""
+    display = Gdk.Display.get_default()
+    for i in range(display.get_n_monitors()):
+        g = display.get_monitor(i).get_geometry()
+        if (g.x, g.y, g.width, g.height) == (geometry.x, geometry.y, geometry.width, geometry.height):
+            return i
+    return None
+
+
+def grab_root_window():
+    """The X11 root window, which holds every monitor. None on Wayland, where only the portal can see other apps."""
+    if os.environ.get('WAYLAND_DISPLAY') or type(Gdk.Display.get_default()).__name__ != 'X11Display':
+        return None
+    root = Gdk.get_default_root_window()
+    return Gdk.pixbuf_get_from_window(root, 0, 0, root.get_width(), root.get_height())
+
+
+CAPTURE_TIMEOUT = 60  # Seconds to wait for the portal, which may first ask the user for permission.
+CAPTURE_REFUSED = 'The desktop refused the screenshot.'  # Portal code 2: an error, or Nocturne isn't allowed (yet).
+CAPTURE_APP_ID = 'io.nocturne.Terminal'  # How the portal knows Nocturne, for its screenshot permission.
+
+
+def portal_screenshot(code, results, started):
+    """(pixbuf, None) or (None, reason) from a portal Screenshot response; reason is 'cancelled' when the user declined.
+    The PNG the portal wrote for this request is deleted once read, so screenshots only stay on disk when saved."""
+    if code == 1:
+        return None, 'cancelled'
+    if code == 2:
+        return None, CAPTURE_REFUSED
+    uri = results.get('uri')
+    if code != 0 or not isinstance(uri, str) or not uri:
+        return None, 'The desktop did not return a screenshot.'
+    try:
+        path = Path(GLib.filename_from_uri(uri)[0])
+    except GLib.Error:
+        return None, f'The desktop returned a screenshot Nocturne cannot open: {uri}'
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file(str(path)), None
+    except GLib.Error as error:
+        return None, error.message
+    finally:
+        try:
+            if path.stat().st_mtime >= started - 2:  # Only the file this request wrote, never an older one.
+                path.unlink()
+        except OSError:
+            pass
+
+
+def grab_screen(done, bus=None):
+    """Grab every monitor and call done(pixbuf, None) or done(None, reason), exactly once, whatever happens: a missing
+    portal falls back to the X11 root window, and a portal that never answers times out after CAPTURE_TIMEOUT.
+    Asynchronous: the portal answers through a D-Bus signal. bus is for tests."""
+    finished = []
+
+    def finish(pixbuf, reason):
+        if not finished:
+            finished.append(True)
+            log('screenshot', f'grabbed {pixbuf.get_width()}×{pixbuf.get_height()}' if pixbuf else f'no screenshot: {reason}')
+            done(pixbuf, reason)
+
+    def fallback(reason):
+        log('screenshot', f'portal unavailable ({reason}); trying the X11 root window')
+        try:
+            pixbuf = grab_root_window()
+        except Exception as error:  # A failed fallback must still answer.
+            log('error', f'screenshot fallback: {error}')
+            pixbuf = None
+        finish(pixbuf, None if pixbuf else reason)
+
+    if bus is None:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        except GLib.Error as error:
+            fallback(error.message)
+            return
+    started = time.time()
+    token = f'nocturne{secrets.token_hex(6)}'
+    request = f'/org/freedesktop/portal/desktop/request/{bus.get_unique_name()[1:].replace(".", "_")}/{token}'
+    state = {'subscription': None, 'timer': None}
+
+    def stop_timer():
+        if state['timer']:
+            GLib.source_remove(state['timer'])
+            state['timer'] = None
+
+    def unwatch():
+        if state['subscription'] is not None:
+            bus.signal_unsubscribe(state['subscription'])
+            state['subscription'] = None
+
+    def watch(path):
+        unwatch()
+        state['subscription'] = bus.signal_subscribe('org.freedesktop.portal.Desktop', 'org.freedesktop.portal.Request', 'Response',
+                                                     path, None, Gio.DBusSignalFlags.NONE, response)
+
+    def response(_bus, _sender, _path, _interface, _signal, params):
+        unwatch()
+        stop_timer()
+        try:
+            code, results = params.unpack()
+            log('screenshot', f'portal answered code {code} after {time.time() - started:.1f}s, uri {results.get("uri")!r}'
+                + (' (after the timeout)' if finished else ''))
+            pixbuf, reason = portal_screenshot(code, results, started)
+        except Exception as error:  # A malformed answer must not leave Nocturne hidden.
+            log('error', f'screenshot portal response: {error}')
+            pixbuf, reason = None, 'The desktop sent an unexpected screenshot answer.'
+        finish(pixbuf, reason)  # After a timeout this only cleans up the portal's file.
+
+    def called(_bus, result):
+        try:
+            handle = bus.call_finish(result).unpack()[0]
+        except GLib.Error as error:
+            unwatch()
+            stop_timer()
+            log('error', f'screenshot portal: {error.message}')
+            fallback('This desktop has no screenshot portal (xdg-desktop-portal).')
+            return
+        log('screenshot', f'portal request {handle}')
+        if handle != request:
+            watch(handle)  # An older portal that ignores handle_token answers on its own path.
+
+    def timed_out():
+        state['timer'] = None
+        log('error', 'screenshot portal did not answer')
+        finish(None, 'The desktop did not answer the screenshot request.')  # Keep listening, to remove a late file.
+        return False
+
+    watch(request)
+    state['timer'] = GLib.timeout_add(int(CAPTURE_TIMEOUT * 1000), timed_out)
+    try:
+        bus.call('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', 'org.freedesktop.portal.Screenshot', 'Screenshot',
+                 GLib.Variant('(sa{sv})', ('', {'handle_token': GLib.Variant('s', token), 'interactive': GLib.Variant('b', False)})),
+                 GLib.VariantType('(o)'), Gio.DBusCallFlags.NONE, -1, None, called)
+    except Exception as error:
+        unwatch()
+        stop_timer()
+        fallback(str(error))
+
+
+def capture_rgb(color):
+    return tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def draw_capture_item(ctx, item, caret=False):
+    """One annotation, in desktop coordinates. Annotation colors are part of the picture, so they are not toned."""
+    r, g, b = capture_rgb(item['color'])
+    ctx.save()
+    ctx.set_line_cap(1)  # Round caps and joins.
+    ctx.set_line_join(1)
+    kind, points = item['kind'], item.get('points')
+    if kind == 'text':
+        layout = PangoCairo.create_layout(ctx)
+        font = UI_FONT.copy()
+        font.set_weight(Pango.Weight.BOLD)
+        font.set_absolute_size(20 * Pango.SCALE)
+        layout.set_font_description(font)
+        layout.set_text(item['text'], -1)
+        ctx.set_source_rgb(r, g, b)
+        ctx.move_to(item['x'], item['y'])
+        PangoCairo.show_layout(ctx, layout)
+        if caret:
+            width, height = layout.get_pixel_size()
+            ctx.rectangle(item['x'] + width + 1, item['y'], 2, max(height, 24))
+            ctx.fill()
+    elif kind in ('pen', 'marker'):
+        ctx.set_source_rgba(r, g, b, 0.4 if kind == 'marker' else 1)
+        ctx.set_line_width(18 if kind == 'marker' else 3)
+        ctx.move_to(*points[0])
+        for point in points[1:] or points:
+            ctx.line_to(*point)
+        ctx.stroke()  # One stroke, so a highlight stays even where it crosses itself.
+    elif kind == 'rect':
+        (x0, y0), (x1, y1) = points
+        ctx.set_source_rgb(r, g, b)
+        ctx.set_line_width(3)
+        ctx.rectangle(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+        ctx.stroke()
+    else:
+        (x0, y0), (x1, y1) = points
+        ctx.set_source_rgb(r, g, b)
+        ctx.set_line_width(3)
+        angle = math.atan2(y1 - y0, x1 - x0)
+        head = min(16, math.hypot(x1 - x0, y1 - y0)) if kind == 'arrow' else 0
+        ctx.move_to(x0, y0)
+        ctx.line_to(x1 - math.cos(angle) * head * 0.7, y1 - math.sin(angle) * head * 0.7)
+        ctx.stroke()
+        if head:
+            ctx.move_to(x1, y1)
+            for side in (-0.45, 0.45):
+                ctx.line_to(x1 - head * math.cos(angle + side), y1 - head * math.sin(angle + side))
+            ctx.close_path()
+            ctx.fill()
+    ctx.restore()
+
+
+class ScreenCapture:
+    """One capture: the grabbed desktop, the selection and the annotations, all in desktop (logical) coordinates,
+    shown by a CaptureScreen on each monitor."""
+
+    def __init__(self, window, shot, monitors=None, show=True):
+        self.window = window
+        self.shot = shot
+        self.show = show  # Tests build a capture without covering the screen.
+        monitors = fit_monitors(shot.get_width(), shot.get_height(), monitor_geometries() if monitors is None else monitors)
+        self.origin = (min(m.x for m in monitors), min(m.y for m in monitors))
+        width = max(m.x + m.width for m in monitors) - self.origin[0]
+        height = max(m.y + m.height for m in monitors) - self.origin[1]
+        self.bounds = (*self.origin, width, height)
+        self.scale = shot.get_width() / width  # Screenshot pixels per logical pixel (2 on a HiDPI desktop).
+        self.surface = Gdk.cairo_surface_create_from_pixbuf(shot, 1, None)
+        self.sel = None  # (x, y, width, height)
+        self.items = []
+        self.tool = None
+        self.color = CAPTURE_COLORS[0]
+        self.drag = None
+        self.editing = None  # The text annotation being typed.
+        self.closed = False
+        self.host = None  # The CaptureScreen that shows the bars.
+        self.screens = [CaptureScreen(self, i, m) for i, m in enumerate(monitors)]
+        self.update()
+
+    # Drawing
+
+    def paint_shot(self, ctx):
+        ctx.save()
+        ctx.translate(*self.origin)
+        ctx.scale(1 / self.scale, 1 / self.scale)
+        ctx.set_source_surface(self.surface, 0, 0)
+        ctx.paint()
+        ctx.restore()
+
+    def draw(self, ctx):
+        """The darkened desktop, the selection at full brightness with its annotations, then its frame."""
+        self.paint_shot(ctx)
+        ctx.set_source_rgba(0, 0, 0, 0.5)
+        ctx.set_fill_rule(1)  # Even-odd: the selection is a hole in the shade.
+        ctx.rectangle(*self.bounds)
+        if self.sel:
+            ctx.rectangle(*self.sel)
+        ctx.fill()
+        ctx.set_fill_rule(0)
+        if not self.sel:
+            return
+        x, y, w, h = self.sel
+        ctx.save()
+        ctx.rectangle(x, y, w, h)
+        ctx.clip()
+        for item in self.items:
+            draw_capture_item(ctx, item, item is self.editing)
+        ctx.restore()
+        ctx.set_source_rgb(*capture_rgb('#fafafa'))
+        ctx.set_line_width(1)
+        ctx.rectangle(x - 0.5, y - 0.5, w + 1, h + 1)
+        ctx.stroke()
+        for hx in (x, x + w / 2, x + w):
+            for hy in (y, y + h / 2, y + h):
+                if (hx, hy) != (x + w / 2, y + h / 2):
+                    ctx.rectangle(round(hx) - 3, round(hy) - 3, 6, 6)
+        ctx.fill()
+
+    def render(self):
+        """The selection with its annotations at the screenshot's full resolution."""
+        x, y, w, h = self.sel
+        width, height = max(1, round(w * self.scale)), max(1, round(h * self.scale))
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+        ctx = cairo.Context(surface)
+        ctx.scale(width / w, height / h)
+        ctx.translate(-x, -y)
+        self.paint_shot(ctx)
+        for item in self.items:
+            draw_capture_item(ctx, item)
+        return Gdk.pixbuf_get_from_surface(surface, 0, 0, width, height)
+
+    def host_screen(self):
+        """The monitor that shows the bars: the one holding the selection's bottom-right corner, else the one that
+        shows most of the selection (the corner can fall where no monitor is, with monitors of different sizes)."""
+        if not self.sel or not self.screens:
+            return None
+        x, y, w, h = self.sel
+        corner = (x + max(w - 1, 0), y + max(h - 1, 0))
+        for screen in self.screens:
+            g = screen.geometry
+            if g.x <= corner[0] < g.x + g.width and g.y <= corner[1] < g.y + g.height:
+                return screen
+        overlap = lambda g: max(0, min(x + w, g.x + g.width) - max(x, g.x)) * max(0, min(y + h, g.y + g.height) - max(y, g.y))
+        return max(self.screens, key=lambda screen: overlap(screen.geometry))
+
+    def update(self):
+        if self.closed:
+            return
+        self.host = self.host_screen()
+        for screen in self.screens:
+            screen.update()
+
+    # Pointer
+
+    def hit(self, x, y):
+        """Which part of the selection is at a point: edges such as 'nw' to resize, 'inside', or None."""
+        if not self.sel:
+            return None
+        sx, sy, sw, sh = self.sel
+        inside = sx <= x <= sx + sw and sy <= y <= sy + sh
+        if self.tool and inside and min(x - sx, sx + sw - x, y - sy, sy + sh - y) > 4:
+            return 'inside'  # With a tool on, only the frame itself resizes.
+        near = 7
+        edges = ''
+        if sx - near <= x <= sx + sw + near:
+            edges += 'n' if abs(y - sy) <= near else 's' if abs(y - sy - sh) <= near else ''
+        if sy - near <= y <= sy + sh + near:
+            edges += 'w' if abs(x - sx) <= near else 'e' if abs(x - sx - sw) <= near else ''
+        return edges or ('inside' if inside else None)
+
+    def cursor(self, x, y):
+        part = self.hit(x, y)
+        if part in CAPTURE_CURSORS:
+            return CAPTURE_CURSORS[part]
+        if part == 'inside':
+            return 'text' if self.tool == 'text' else 'crosshair' if self.tool else 'move'
+        return 'crosshair'
+
+    def press(self, x, y):
+        if self.closed:
+            return
+        self.commit_text()
+        part = self.hit(x, y)
+        if part in CAPTURE_CURSORS:
+            self.drag = ('resize', part, self.sel)
+        elif part == 'inside' and self.tool == 'text':
+            self.editing = {'kind': 'text', 'x': x, 'y': y - 12, 'text': '', 'color': self.color}
+            self.items.append(self.editing)
+        elif part == 'inside' and self.tool:
+            item = {'kind': self.tool, 'color': self.color, 'points': [(x, y)] if self.tool in ('pen', 'marker') else [(x, y), (x, y)]}
+            self.items.append(item)
+            self.drag = ('draw', item)
+        elif part == 'inside':
+            self.drag = ('move', self.sel, (x, y))
+        else:
+            self.drag = ('new', (x, y), self.sel)  # A click without a drag keeps the selection there was.
+            self.sel = (x, y, 0, 0)
+        self.update()
+
+    def motion(self, x, y):
+        if not self.drag:
+            return
+        kind = self.drag[0]
+        bx, by, bw, bh = self.bounds
+        x, y = min(max(x, bx), bx + bw), min(max(y, by), by + bh)
+        if kind == 'new':
+            (x0, y0) = self.drag[1]
+            self.sel = (min(x0, x), min(y0, y), abs(x - x0), abs(y - y0))
+        elif kind == 'move':
+            (sx, sy, sw, sh), (x0, y0) = self.drag[1], self.drag[2]
+            self.sel = (min(max(sx + x - x0, bx), bx + bw - sw), min(max(sy + y - y0, by), by + bh - sh), sw, sh)
+        elif kind == 'resize':
+            edges, (sx, sy, sw, sh) = self.drag[1], self.drag[2]
+            x0, y0, x1, y1 = sx, sy, sx + sw, sy + sh
+            x0, x1 = (x, x1) if 'w' in edges else (x0, x) if 'e' in edges else (x0, x1)
+            y0, y1 = (y, y1) if 'n' in edges else (y0, y) if 's' in edges else (y0, y1)
+            self.sel = (min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+        elif kind == 'draw':
+            item = self.drag[1]
+            if item['kind'] in ('pen', 'marker'):
+                item['points'].append((x, y))
+            else:
+                item['points'][1] = (x, y)
+        self.update()
+
+    def release(self):
+        if not self.drag:
+            return
+        drag, self.drag = self.drag, None
+        if self.sel and (self.sel[2] < 3 or self.sel[3] < 3):
+            # A click, or a selection shrunk to nothing: keep the one there was (annotations stay visible).
+            self.sel = drag[2] if drag[0] in ('new', 'resize') else drag[1] if drag[0] == 'move' else None
+        if self.sel:
+            self.sel = tuple(round(v) for v in self.sel)
+        item = drag[1] if drag[0] == 'draw' else None
+        if item and item in self.items and item['kind'] not in ('pen', 'marker') and item['points'][0] == item['points'][1]:
+            self.items.remove(item)  # A click with a shape tool draws nothing.
+        self.update()
+
+    # Commands
+
+    def set_tool(self, tool):
+        self.commit_text()
+        self.tool = tool
+        self.update()
+
+    def set_color(self, color):
+        self.color = color
+        if self.editing:
+            self.editing['color'] = color
+        self.update()
+
+    def type_key(self, event):
+        """Typing into the text annotation being edited. True when the key was used."""
+        if not self.editing:
+            return False
+        key = Gdk.keyval_name(event.keyval) or ''
+        if key in ('Return', 'KP_Enter', 'Escape'):
+            self.commit_text()
+        elif key == 'BackSpace':
+            self.editing['text'] = self.editing['text'][:-1]
+        else:
+            char = chr(Gdk.keyval_to_unicode(event.keyval) or 0)
+            if not char.isprintable() or event.state & Gdk.ModifierType.CONTROL_MASK:
+                return False
+            self.editing['text'] += char
+        self.update()
+        return True
+
+    def commit_text(self):
+        if self.editing and not self.editing['text'].strip():
+            self.items.remove(self.editing)
+        self.editing = None
+
+    def undo(self):
+        self.commit_text()
+        if self.items:
+            self.items.pop()
+        self.update()
+
+    def select_all(self, geometry):
+        self.commit_text()
+        self.sel = (geometry.x, geometry.y, geometry.width, geometry.height)
+        self.update()
+
+    def paste_text(self, text):
+        """Clipboard text into the text annotation being typed, on one line."""
+        if self.editing and text and not self.closed:
+            self.editing['text'] += ' '.join(text.split())
+            self.update()
+
+    def copy(self):
+        if not self.sel or self.closed:
+            return
+        self.commit_text()
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        picture = self.render()
+        clipboard.set_image(picture)
+        clipboard.store()
+        log('screenshot', f'copied {picture.get_width()}×{picture.get_height()} with {len(self.items)} annotation(s)')
+        self.close('Screenshot copied to the clipboard')
+
+    def save(self):
+        """Save to Pictures/Screenshots under a new name; never overwrites."""
+        if not self.sel or self.closed:
+            return None
+        self.commit_text()
+        folder = screenshot_dir()
+        stamp = datetime.now().strftime('%Y-%m-%d %H-%M-%S')
+        path = folder / f'Screenshot {stamp}.png'
+        count = 1
+        while path.exists():
+            count += 1
+            path = folder / f'Screenshot {stamp} ({count}).png'
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            self.render().savev(str(path), 'png', [], [])
+        except (OSError, GLib.Error) as error:
+            log('error', f'screenshot save to {path}: {getattr(error, "message", error)}')
+            self.close(None)
+            self.window.message(f'Could not save the screenshot:\n{getattr(error, "message", error)}')
+            return None
+        log('screenshot', f'saved {path} with {len(self.items)} annotation(s)')
+        self.close(f'Screenshot saved to {display_path(str(path))}')
+        return path
+
+    def close(self, text=None):
+        if self.closed:
+            return
+        self.closed = True
+        if text is None:
+            log('screenshot', 'closed without copying or saving')
+        for screen in self.screens:
+            screen.destroy()
+        # GTK's callbacks keep this object alive, so the full-screen images must be let go here (32 MB per screenshot).
+        self.shot = self.surface = self.host = None
+        self.screens = []
+        self.window.capture_done(self, text)
+
+
+class CaptureScreen(Gtk.Window):
+    """The capture on one monitor, full screen: its part of the desktop, plus the tool bars when the selection ends here."""
+
+    def __init__(self, capture, index, geometry):
+        super().__init__()
+        self.capture = capture
+        self.geometry = geometry
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_keep_above(True)
+        self.get_style_context().add_class('capture')
+        overlay = Gtk.Overlay()
+        overlay.connect('get-child-position', self.place)
+        self.overlay = overlay
+        self.area = Gtk.DrawingArea()
+        self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.area.connect('draw', self.on_draw)
+        self.area.connect('button-press-event', self.on_press)
+        self.area.connect('button-release-event', lambda *_: self.capture.release())
+        self.area.connect('motion-notify-event', self.on_motion)
+        overlay.add(self.area)
+        self.hint = label('Drag to select an area   ·   Ctrl+A  whole screen   ·   Esc  cancel', 'capture-hint')
+        self.size_label = label('', 'capture-size')
+        # Side bar: the drawing tools, the color and undo. Bottom bar: copy, save, close.
+        self.tools = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.tool_buttons = {}
+        self.syncing = False
+        for name, title in CAPTURE_TOOLS:
+            tool = Gtk.ToggleButton()
+            tool.add(icon_image(f'capture-{name}', 16, self))
+            tool.set_tooltip_text(title)
+            tool.connect('toggled', self.tool_toggled, name)
+            self.tools.pack_start(tool, False, False, 0)
+            self.tool_buttons[name] = tool
+        self.swatch = Gtk.MenuButton()
+        self.swatch.set_tooltip_text('Color')
+        dot = Gtk.DrawingArea()
+        dot.set_size_request(16, 16)
+        dot.connect('draw', self.draw_swatch)
+        self.swatch.add(dot)
+        self.swatch.set_popover(self.color_menu())
+        self.tools.pack_start(self.swatch, False, False, 0)
+        self.undo_button = self.bar_button('undo', 'Undo  ·  Ctrl+Z', self.capture.undo)
+        self.tools.pack_start(self.undo_button, False, False, 0)
+        self.actions = Gtk.Box(spacing=2)
+        for name, tip, callback in (('copy', 'Copy to clipboard  ·  Ctrl+C', self.capture.copy),
+                                    ('save', f'Save to {display_path(str(screenshot_dir()))}  ·  Ctrl+S', self.capture.save),
+                                    ('close', 'Close  ·  Esc', self.capture.close)):
+            self.actions.pack_start(self.bar_button(name, tip, callback), False, False, 0)
+        for bar in (self.tools, self.actions):
+            bar.get_style_context().add_class('capture-bar')
+        for widget in (self.hint, self.size_label, self.tools, self.actions):
+            widget.show_all()
+            widget.set_no_show_all(True)
+            overlay.add_overlay(widget)
+        self.add(overlay)
+        self.connect('key-press-event', self.on_key)
+        self.connect('delete-event', lambda *_: self.capture.close() or True)
+        overlay.show_all()
+        if capture.show:
+            index = monitor_index(geometry)
+            if index is not None:
+                self.fullscreen_on_monitor(self.get_screen(), index)
+            else:
+                self.move(geometry.x, geometry.y)
+                self.resize(geometry.width, geometry.height)
+            self.show()
+
+    def bar_button(self, icon, tip, callback):
+        widget = Gtk.Button()
+        widget.add(icon_image(f'capture-{icon}', 16, self))
+        widget.set_tooltip_text(tip)
+        widget.connect('clicked', lambda _: callback())
+        return widget
+
+    def color_menu(self):
+        menu = Gtk.Popover()
+        menu.get_style_context().add_class('capture-colors')
+        grid = Gtk.Box(spacing=2)
+        for color in CAPTURE_COLORS:
+            choice = Gtk.Button()
+            dot = Gtk.DrawingArea()
+            dot.set_size_request(16, 16)
+            dot.connect('draw', lambda _, ctx, c=color: self.paint_dot(ctx, c))
+            choice.add(dot)
+            choice.connect('clicked', lambda _, c=color: (menu.popdown(), self.capture.set_color(c)))
+            grid.pack_start(choice, False, False, 0)
+        grid.show_all()
+        menu.add(grid)
+        return menu
+
+    def paint_dot(self, ctx, color):
+        ctx.arc(8, 8, 7, 0, 2 * math.pi)
+        ctx.set_source_rgb(*capture_rgb(color))
+        ctx.fill_preserve()
+        ctx.set_source_rgb(*capture_rgb(tone('#27272a')))
+        ctx.set_line_width(1)
+        ctx.stroke()
+
+    def draw_swatch(self, _, ctx):
+        self.paint_dot(ctx, self.capture.color)
+
+    def tool_toggled(self, tool, name):
+        if not self.syncing:
+            self.capture.set_tool(name if tool.get_active() else None)
+
+    def place(self, _overlay, widget, rect):
+        """Overlay children sit exactly where update() put them, so the rest of the screen still takes the pointer."""
+        if not getattr(widget, 'at', None):
+            return False
+        size = widget.get_preferred_size()[1]
+        rect.x, rect.y = widget.at
+        rect.width, rect.height = size.width, size.height
+        return True
+
+    def update(self):
+        """Redraw, and place the hint, the size and the bars (only on the monitor where the selection ends)."""
+        c = self.capture
+        g = self.geometry
+        self.area.queue_draw()
+        self.syncing = True
+        for name, tool in self.tool_buttons.items():
+            tool.set_active(c.tool == name)
+        self.syncing = False
+        self.swatch.queue_draw()
+        self.undo_button.set_sensitive(bool(c.items))
+        self.hint.set_visible(not c.sel)
+        self.hint.at = (round((g.width - self.hint.get_preferred_size()[1].width) / 2), 28)
+        host = c.host is self and (c.drag is None or c.drag[0] == 'draw')  # Hidden while the selection itself moves.
+        if c.sel:
+            x, y, w, h = c.sel
+            show = g.x - 40 < x + 1 and x < g.x + g.width and g.y - 40 < y + 1 and y < g.y + g.height
+            self.size_label.set_text(f'{round(w * c.scale)} × {round(h * c.scale)}')
+            self.size_label.set_visible(bool(show))
+            size = self.size_label.get_preferred_size()[1]
+            ly = y - g.y - size.height - 6
+            self.size_label.at = (max(0, round(x - g.x)), round(ly if ly >= 0 else y - g.y + 6))
+            if host:
+                x, y = x - g.x, y - g.y  # This monitor's coordinates.
+                tools = self.tools.get_preferred_size()[1]
+                tx = x + w + 8 if x + w + 8 + tools.width <= g.width else x - tools.width - 8 if x - tools.width - 8 >= 0 else x + w - tools.width - 8
+                self.tools.at = (round(max(0, tx)), round(max(0, min(y, g.height - tools.height))))  # Never above the top.
+                bar = self.actions.get_preferred_size()[1]
+                by = y + h + 8 if y + h + 8 + bar.height <= g.height else y - bar.height - 8 if y - bar.height - 8 >= 0 else y + h - bar.height - 8
+                self.actions.at = (round(max(0, min(x + w - bar.width, g.width - bar.width))), round(max(0, min(by, g.height - bar.height))))
+        else:
+            self.size_label.hide()
+        self.tools.set_visible(bool(c.sel and host))
+        self.actions.set_visible(bool(c.sel and host))
+        self.overlay.queue_resize()
+
+    def on_draw(self, _, ctx):
+        ctx.translate(-self.geometry.x, -self.geometry.y)
+        self.capture.draw(ctx)
+
+    def on_press(self, _, event):
+        if event.button == Gdk.BUTTON_SECONDARY and not self.capture.sel:
+            self.capture.close()  # Right-click cancels before anything is selected; after that only Esc or ×.
+        elif event.button == Gdk.BUTTON_PRIMARY and event.type == Gdk.EventType.BUTTON_PRESS:
+            self.capture.press(event.x + self.geometry.x, event.y + self.geometry.y)
+        return True
+
+    def on_motion(self, _, event):
+        x, y = event.x + self.geometry.x, event.y + self.geometry.y
+        if self.capture.drag:
+            self.capture.motion(x, y)
+        elif self.area.get_window():
+            self.area.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), self.capture.cursor(x, y)))
+        return True
+
+    def on_key(self, _, event):
+        if self.capture.type_key(event):
+            return True
+        mods = event.state & Gtk.accelerator_get_default_mod_mask()
+        key = (Gdk.keyval_name(event.keyval) or '').lower()
+        if self.capture.editing and mods == Gdk.ModifierType.CONTROL_MASK and key == 'v':
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(lambda _, text: self.capture.paste_text(text))
+            return True
+        if key == 'escape':
+            self.capture.close()
+        elif key in ('return', 'kp_enter'):
+            self.capture.copy()
+        elif mods == Gdk.ModifierType.CONTROL_MASK and key in ('c', 's', 'z', 'a'):
+            {'c': self.capture.copy, 's': self.capture.save, 'z': self.capture.undo,
+             'a': lambda: self.capture.select_all(self.geometry)}[key]()
+        else:
+            return False
+        return True
 
 
 class Window(Gtk.ApplicationWindow):
@@ -10122,121 +18645,181 @@ class Window(Gtk.ApplicationWindow):
         self.closing = False
         self.syncing_screens = False
         self.workspaces = {}
-        self.settings = {'format_on_save': True}
+        self.settings = {'format_on_save': True, 'chat_view': True}  # Chat is the default view; a saved choice replaces it.
         self.connect('delete-event', self.confirm_window_close)
         self.connect('key-press-event', self.on_key)
-        self.header = Gtk.HeaderBar(title='Nocturne', subtitle='Claude and Codex, one project at a time.')
+        self.header = Gtk.HeaderBar(title='Nocturne', subtitle='Claude, Codex and Gemini, one project at a time.')
         self.header.set_show_close_button(True)
-        # Agent view header, icons only: ☰ projects list, ⌂ Terminal view, Explorer, then the Agents / Terminals tab groups.
+        # Top bar (purple, like the rail): the projects-list toggle. The title sits in the channel header above the tabs.
         toggle = Gtk.Button()
         toggle.add(icon_image('menu', 18, self))
         toggle.get_style_context().add_class('header-tool')
         toggle.set_tooltip_text('Show or hide the projects list')
         toggle.connect('clicked', lambda _: self.sidebar.set_visible(not self.sidebar.get_visible()))
-        # Terminal view (the default) and Agent view (projects, agents, Explorer, Git) share the window; this switches between them.
-        self.mode = 'terminal'
-        # A segmented [Terminal | Agents] switch; the current view is highlighted.
-        self.view_switch = Gtk.Box()
+        self.header.pack_start(toggle)
+        self.sidebar_toggle = toggle
+        self.header.set_custom_title(Gtk.Box())
+        # The brand: a round logo, the name and a status line under it (green while sessions are running).
+        avatar = Gtk.Image.new_from_icon_name('io.nocturne.Terminal', Gtk.IconSize.DND)
+        avatar.set_pixel_size(38)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        names.set_valign(Gtk.Align.CENTER)
+        names.pack_start(label('Nocturne', 'app-name'), False, False, 0)
+        self.app_status = label('', 'app-status')
+        names.pack_start(self.app_status, False, False, 0)
+        brand = Gtk.Box(spacing=10)
+        brand.set_tooltip_text('Nocturne')
+        brand.pack_start(avatar, False, False, 0)
+        brand.pack_start(names, False, False, 0)
+        self.header.pack_start(brand)
+        # Right side: the dark New session pill, then round icon buttons for what the rail also holds.
+        self.header_pill = Gtk.Button()
+        plus = Gtk.Box(spacing=8)
+        plus.pack_start(icon_image('session-add', 16, self, color='#18181c'), False, False, 0)
+        plus.pack_start(label('New session'), False, False, 0)
+        self.header_pill.add(plus)
+        self.header_pill.get_style_context().add_class('pill')
+        self.header_pill.set_tooltip_text('Start an agent or a shell in this project')
+        self.header_pill.connect('clicked', lambda b: self.new_session_menu(b))
+        self.header.pack_end(self.header_pill)
+        # The Chat / CLI switch: Chat shows an agent session as a conversation with a message box, CLI shows its terminal.
+        self.view_switch = Gtk.Box(spacing=2)
         self.view_switch.get_style_context().add_class('view-switch')
-        self.view_buttons = {}
-        for mode, text, icon, tip in (('terminal', 'Terminal', 'terminal', 'Plain terminal tabs'),
-                                      ('agents', 'Agents', 'agents', 'Projects, Claude and Codex, Explorer and Git')):
+        self.view_switch.set_valign(Gtk.Align.CENTER)
+        self.view_buttons, self.syncing_view = {}, False
+        for name, icon, text in ((True, 'message-square', 'Chat'), (False, 'terminal', 'CLI')):
+            tool = Gtk.ToggleButton()
             inner = Gtk.Box(spacing=7)
             inner.pack_start(icon_image(icon, 14, self), False, False, 0)
             inner.pack_start(label(text), False, False, 0)
-            choice = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
-            choice.add(inner)
-            choice.set_tooltip_text(f'{tip}  ·  Ctrl+Shift+A')
-            choice.connect('clicked', lambda _, m=mode: self.mode != m and self.set_mode(m))
-            self.view_switch.pack_start(choice, False, False, 0)
-            self.view_buttons[mode] = choice
-        self.header.pack_start(self.view_switch)
-        # One-line title: icon, name, then the folder in a monospace pill.
-        title_box = Gtk.Box(spacing=9)
+            tool.add(inner)
+            tool.connect('toggled', self.view_toggled, name)
+            self.view_switch.pack_start(tool, False, False, 0)
+            self.view_buttons[name] = tool
+        self.header.pack_end(self.view_switch)
+        # The Light / Dark switch: one round button that shows the style it switches to (sun in dark, moon in light).
+        self.appearance_button = Gtk.Button()
+        self.appearance_button.get_style_context().add_class('round')
+        self.appearance_button.connect('clicked', lambda _: self.set_appearance('dark' if LIGHT else 'light'))
+        self.header.pack_end(self.appearance_button)
+        self.sync_appearance_button()
+        self.header_screens = {}
+        for name, icon, tip in (('changes', 'git-flow', 'Git Flow  ·  Ctrl+Shift+G'), ('agent-tools', 'agent-tools', 'Skills  ·  Ctrl+Shift+H'),
+                                ('phone', 'phone', 'Phone  ·  mirror Nocturne on your phone')):
+            tool = Gtk.ToggleButton()
+            tool.add(icon_image(icon, 16, self))
+            tool.get_style_context().add_class('round')
+            tool.set_tooltip_text(tip)
+            tool.connect('toggled', self.screen_toggled, name)
+            self.header.pack_end(tool)
+            self.header_screens[name] = tool
+        for icon, tip, action in (('camera', 'Screenshot  ·  Ctrl+Shift+S', lambda _: self.capture_screen()),
+                                  ('import', 'Import project  ·  Ctrl+Shift+O', lambda _: self.import_project())):
+            tool = Gtk.Button()
+            tool.add(icon_image(icon, 16, self))
+            tool.get_style_context().add_class('round')
+            tool.set_tooltip_text(tip)
+            tool.connect('clicked', action)
+            self.header.pack_end(tool)
+            if icon == 'camera':
+                self.capture_button = tool
+        # Channel header: icon, name, then the folder in a monospace pill.
+        self.channel_header = Gtk.Box(spacing=9)
+        self.channel_header.get_style_context().add_class('channel-header')
         self.header_icon = Gtk.Box()
+        self.header_icon.pack_start(icon_image('agents', 15, self), False, False, 0)
         self.header_name = label('', 'header-name')
         self.header_path = label('', 'header-path')
         self.header_path.set_ellipsize(Pango.EllipsizeMode.START)
         self.header_path.set_max_width_chars(48)
         for widget in (self.header_icon, self.header_name, self.header_path):
             widget.set_valign(Gtk.Align.CENTER)
-            title_box.pack_start(widget, False, False, 0)
-        self.header.set_custom_title(title_box)
-        self.header.pack_start(toggle)
-        self.sidebar_toggle = toggle
-        self.home_button = Gtk.Button()
-        self.home_button.add(icon_image('home', 18, self))
-        self.home_button.get_style_context().add_class('header-tool')
-        self.home_button.set_tooltip_text('Terminal view  ·  Ctrl+Shift+A')
-        self.home_button.connect('clicked', lambda _: self.set_mode('terminal'))
-        self.header.pack_start(self.home_button)
+            self.channel_header.pack_start(widget, False, False, 0)
+        # Icon rail: the app, Home and the tab groups at the top (icon, label under it, count at the corner), then the
+        # feature screens and Screenshot at the bottom.
+        self.rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.rail.get_style_context().add_class('rail')
+        self.home_button = self.rail_item(Gtk.Button(), 'home')
+        self.home_button.set_tooltip_text('Home folder  ·  Ctrl+Shift+A')
+        self.home_button.connect('clicked', lambda _: self.project_list.select_row(self.scratch.row))
+        self.rail.pack_start(self.home_button, False, False, 0)
         # Group switches: Explorer (open files; also opens the tree), Agents, Terminals, Notes. Each shows only its own tabs.
         self.group_buttons = {}
         for name, title in sorted(TAB_GROUPS, key=lambda g: g[0] != 'files'):
-            tool = Gtk.ToggleButton()
-            inner = Gtk.Box(spacing=5)
-            inner.pack_start(icon_image(GROUP_ICONS[name], 17, self), False, False, 0)
-            tool.count = label('', 'tool-count')
-            inner.pack_start(tool.count, False, False, 0)
-            tool.add(inner)
+            if name in HIDDEN_GROUPS:
+                continue
+            tool = self.rail_item(Gtk.ToggleButton(), GROUP_ICONS[name])
             tool.title = title
-            tool.get_style_context().add_class('header-tool')
             tool.connect('toggled', self.group_toggled, name)
-            self.header.pack_start(tool)
+            self.rail.pack_start(tool, False, False, 0)
             self.group_buttons[name] = tool
         self.explorer_button = self.group_buttons['files']
-        self.screen_buttons = {}
+        # Screenshot, Phone, Skills and Git Flow live in the top bar (never twice); the rail keeps the two screens it has no button for.
+        self.screen_buttons = dict(self.header_screens)
         self.syncing_screens = False
-        for name, tip in (('gitkraken', 'GitKraken  ·  Ctrl+Shift+K'), ('changes', 'Changes  ·  Ctrl+Shift+G'),
-                          ('agent-tools', 'Skills  ·  Ctrl+Shift+H'), ('gateway', 'AI Gateway')):
-            tool = Gtk.ToggleButton()
-            tool.add(icon_image({'changes': 'git-flow'}.get(name, name), 18, self))
+        self.capture = None
+        for name, tip in (('agent-rules', 'Agent rules  ·  all projects'), ('gateway', 'AI Gateway')):
+            tool = self.rail_item(Gtk.ToggleButton(), name)
             tool.set_tooltip_text(tip)
-            tool.get_style_context().add_class('header-tool')
             tool.connect('toggled', self.screen_toggled, name)
-            self.header.pack_end(tool)
+            self.rail.pack_end(tool, False, False, 0)
             self.screen_buttons[name] = tool
+        self.rail.pack_end(Gtk.Separator(), False, False, 0)
         self.set_titlebar(self.header)
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         root.get_style_context().add_class('main')
         self.add(root)
-        self.views = Gtk.Stack()
-        root.pack_start(self.views, True, True, 0)
-        start = os.getcwd() if os.path.isdir(os.getcwd()) and os.getcwd() != '/' else str(Path.home())
-        self.terminal_view = Workspace(self, {'name': 'Terminal', 'path': start}, plain=True)
-        self.views.add_named(self.terminal_view, 'terminal')
         body = Gtk.Box()
-        self.views.add_named(body, 'agents')
-        self.sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        self.sidebar.set_size_request(270, -1)
+        root.pack_start(body, True, True, 0)
+        rail_scroll = Gtk.ScrolledWindow()  # Scrolls (without a bar) only when the window is shorter than the rail.
+        rail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        rail_scroll.set_propagate_natural_width(True)
+        rail_scroll.add(self.rail)
+        body.pack_start(rail_scroll, False, False, 0)
+        # Sidebar: the title, a filter, Home, then the collapsible Projects section. The selected project lists its open
+        # sessions under it, the current one highlighted.
+        self.sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.sidebar.set_size_request(260, -1)
         self.sidebar.get_style_context().add_class('sidebar')
         body.pack_start(self.sidebar, False, False, 0)
-        brand = Gtk.Box(spacing=10)
-        brand.pack_start(Gtk.Image.new_from_icon_name('io.nocturne.Terminal', Gtk.IconSize.DIALOG), False, False, 0)
-        brand.pack_start(label('Nocturne', 'brand'), False, False, 0)
-        self.sidebar.pack_start(brand, False, False, 0)
+        self.project_filter = Gtk.Entry(placeholder_text='Find a project or session')
+        self.project_filter.get_style_context().add_class('sidebar-find')
+        self.project_filter.connect('changed', lambda _: self.filter_projects())
+        self.sidebar.pack_start(self.project_filter, False, False, 0)
+        self.projects_collapsed = False
+        self.section_arrow = GlyphLabel('▾', ('sidebar-arrow',), tint=('muted',), size=12)
+        section = Gtk.Box(spacing=8)
+        section.pack_start(self.section_arrow, False, False, 0)
+        section.pack_start(label('Projects'), False, False, 0)
+        self.section_button = Gtk.Button()
+        self.section_button.add(section)
+        self.section_button.get_style_context().add_class('sidebar-section')
+        sidebar_tip(self.section_button, 'Show or hide the projects')
+        self.section_button.connect('clicked', lambda _: self.toggle_projects())
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.project_list = Gtk.ListBox()
         self.project_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.project_list.connect('row-selected', lambda _, row: row and self.show_project(row.workspace))
         self.project_list.connect('button-press-event', self.project_menu)
-        self.project_list.set_header_func(self.list_header)
-        scroll.add(self.project_list)
+        self.project_list.set_filter_func(self.project_visible)
+        listing.pack_start(self.project_list, False, False, 0)
+        scroll.add(listing)
         self.sidebar.pack_start(scroll, True, True, 0)
-        self.sidebar.pack_start(button('+  Import project', lambda _: self.import_project(), 'outline'), False, False, 0)
-        self.sidebar.pack_start(label('Each project keeps its own sessions,\nstarted in its own folder.', 'muted'), False, False, 0)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        body.pack_start(column, True, True, 0)
+        column.pack_start(self.channel_header, False, False, 0)
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
-        body.pack_start(self.stack, True, True, 0)
+        column.pack_start(self.stack, True, True, 0)
         GLib.timeout_add_seconds(3, self.match_codex)
         # Codex approvals and turn-end markers from the hooks; the heartbeat tells a hook that Nocturne can answer it.
         self.approving = False
+        self.approval_ask = self.approval_dialog = None
         self.answered = set()
         self.turn_marks = None
-        self.poll_agent_tools()
-        GLib.timeout_add(700, self.poll_agent_tools)
-        # Status bar: a message on the left (notify(), the folder and counts); in the Terminal view, keycap shortcut hints on the right.
+        # Status bar: a message on the left and shortcut hints.
         self.status_bar = Gtk.Box(spacing=12)
         self.status_bar.get_style_context().add_class('status')
         self.status = label('')
@@ -10249,7 +18832,7 @@ class Window(Gtk.ApplicationWindow):
             prefix.pack_start(label(part, 'kbd'), False, False, 0)
         prefix.pack_start(label('+', 'kbd-label'), False, False, 2)
         self.status_keys.pack_start(prefix, False, False, 0)
-        for keys, text in (('T', 'New'), ('F', 'Find'), ('R', 'Rename'), ('W', 'Close'), ('PgUp/PgDn', 'Switch'), ('C/V', 'Copy/Paste'), ('A', 'Agent view')):
+        for keys, text in (('T', 'New'), ('F', 'Find'), ('R', 'Rename'), ('W', 'Close'), ('PgUp/PgDn', 'Switch'), ('C/V', 'Copy/Paste'), ('S', 'Screenshot'), ('A', 'Home')):
             item = Gtk.Box(spacing=5)
             item.pack_start(label(keys, 'kbd'), False, False, 0)
             item.pack_start(label(text, 'kbd-label'), False, False, 0)
@@ -10257,31 +18840,78 @@ class Window(Gtk.ApplicationWindow):
         for child in self.status_keys.get_children():
             child.show_all()
         self.status_bar.pack_end(self.status_keys, False, False, 0)
-        root.pack_end(self.status_bar, False, False, 0)
+        self.memory_button = button('', lambda _: self.show_memory_report(), 'memory-button')
+        self.memory_button.set_tooltip_text('Memory in use. Click for what uses it.')
+        self.status_bar.pack_end(self.memory_button, False, False, 0)
+        self.memory_popover = None
+        self.update_memory_button()
+        GLib.timeout_add_seconds(5, self.update_memory_button)
+        column.pack_end(self.status_bar, False, False, 0)
         self.show_all()
         state = self.load_state()
         self.settings.update(state['settings'])
+        self.sync_view_buttons()
         home = state['home']
-        self.scratch = self.add_project(dict(SCRATCH, sessions=home.get('sessions'), files=home.get('files'), notes=home.get('notes'), explorer=home.get('explorer'),
+        self.scratch = self.add_project(dict(SCRATCH, sessions=home.get('sessions'), files=home.get('files'), notes=home.get('notes'), api=home.get('api'), explorer=home.get('explorer'),
                                              explorer_width=home.get('explorer_width', 260)), scratch=True).workspace
         for project in state['projects']:
             self.add_project(project)
         rows = self.project_list.get_children()
-        active = next((r for r in rows[1:] if r.workspace.project['path'] == state.get('active')), rows[0])
-        self.project_list.select_row(active)
-        self.set_mode('terminal')
+        self.project_list.select_row(rows[0])
+        self.status_keys.set_visible(False)
+        self.poll_agent_tools()
+        GLib.timeout_add(700, self.poll_agent_tools)
+        GLib.timeout_add_seconds(60, self.sleep_idle_agents)
+        GLib.timeout_add_seconds(3, self.check_project_folders)
+        GLib.timeout_add_seconds(3, self.update_app_status)
+        self.update_app_status()
+        self.bridge = ChromeBridge(self)  # The Chrome extension's chat panel sends its prompts here.
+        try:
+            self.bridge.start()
+        except OSError as error:
+            log('bridge', f'the Chrome extension socket could not open: {error}')
+        self.phone = PhoneBridge(self)  # The paired phone app; listens only once a phone is paired (Phone screen).
+        if phone_pairing():
+            self.phone.start()
+        GLib.timeout_add_seconds(2, self.phone_watch)  # Approvals and questions for the phone's notifications.
+
+    def phone_watch(self):
+        if self.closing:
+            return False
+        try:
+            self.phone.watch()
+        except Exception as error:  # A failed look must not stop the next one.
+            log('error', f'phone notifications: {error!r}')
+        return True
+
+    def rail_item(self, item, icon):
+        """A rail button: the icon on a rounded tile with a count at its corner. No text: the tooltip names it."""
+        item.get_style_context().add_class('rail-item')
+        tile = Gtk.Box()
+        tile.get_style_context().add_class('rail-icon')
+        image = icon_image(icon, 20, self)
+        tile.set_center_widget(image)
+        corner = Gtk.Overlay(halign=Gtk.Align.CENTER)
+        corner.add(tile)
+        item.count = label('', 'tool-count')
+        item.count.set_halign(Gtk.Align.END)
+        item.count.set_valign(Gtk.Align.START)
+        item.count.set_no_show_all(True)  # Never shown: the user found the counts noisy; the tooltip says how many are open.
+        corner.add_overlay(item.count)
+        item.add(corner)
+        return item
 
     def group_toggled(self, tool, name):
         workspace = self.current_workspace()
-        if self.syncing_screens or workspace is None or workspace.plain:
+        if self.syncing_screens or workspace is None:
             return
         if not tool.get_active():  # Clicking the shown group keeps it shown; for Explorer it hides or shows the tree.
             if name == 'files':
                 workspace.toggle_explorer()
-            elif name == 'agents':
-                workspace.toggle_sessions()
             elif name == 'notes':
                 workspace.toggle_notes()
+            elif name == 'api':
+                workspace.toggle_api()
             self.sync_group_buttons(workspace)
             return
         workspace.show_group(name)
@@ -10290,21 +18920,116 @@ class Window(Gtk.ApplicationWindow):
         workspace.refresh_strip()  # Swap the tabs and the checked icon now, not on the next idle.
         self.sync_group_buttons(workspace)
 
+    def new_session_menu(self, anchor=None):
+        workspace = self.current_workspace()
+        if workspace is None:
+            return
+        if getattr(workspace, 'header_menu', None) is None:
+            workspace.header_menu = workspace.session_menu()
+        workspace.header_menu.set_relative_to(anchor or self.header_pill)
+        workspace.header_menu.popup()
+
     def sync_group_buttons(self, workspace):
         """Check the header icon of the group whose tabs are shown, and put each group's count beside its icon."""
         self.syncing_screens, before = True, self.syncing_screens
+        self.header_pill.set_tooltip_text(f'New session in {"your home folder" if workspace.scratch else "this project"}')
         pages = workspace.pages()
         for name, tool in self.group_buttons.items():
             count = len([p for p in pages if workspace.page_group(p) == name])
-            tool.set_active(name == workspace.strip_group)
+            tool.set_active(not workspace.screen and name == workspace.strip_group)
             tool.count.set_text(str(count) if count else '')
-            tool.count.set_visible(bool(count))
+            tool.count.set_visible(False)
             done = any(getattr(p.term, 'turn_done', False) for p in pages if workspace.page_group(p) == name and p.term)
             tool.count.get_style_context().add_class('attention') if done else tool.count.get_style_context().remove_class('attention')
             tool.set_tooltip_text(f'{tool.title}  ·  {count} open' + ('  ·  click again or Ctrl+Shift+E to show or hide the tree' if name == 'files' else
                                                                        '  ·  click again to show or hide the sessions list' if name == 'agents' else
-                                                                       '  ·  click again or Ctrl+Shift+J to show or hide the notes list' if name == 'notes' else ''))
+                                                                       '  ·  click again or Ctrl+Shift+J to show or hide the notes list' if name == 'notes' else
+                                                                       '  ·  HTTP requests, Postman style  ·  click again to show or hide the requests list' if name == 'api' else ''))
         self.syncing_screens = before
+        self.render_sidebar_sessions(workspace)
+
+    def render_sidebar_sessions(self, workspace):
+        """Under the selected project, its open sessions (agents and shells), the current one highlighted. Rows are kept
+        and updated in place, never rebuilt, so a refresh can't pull a row from under the pointer."""
+        text = self.project_filter.get_text().strip().lower()
+        for row in self.project_list.get_children():
+            mine = row.workspace is workspace
+            pages = [p for p in row.workspace.pages() if getattr(p, 'term', None)] if mine else []
+            if text and text not in row.workspace.project['name'].lower():
+                pages = [p for p in pages if text in p.tab_title.get_text().lower()]
+            for page in [p for p in row.session_buttons if p not in pages]:
+                row.session_buttons.pop(page).destroy()
+            current = workspace.tabs.get_nth_page(workspace.tabs.get_current_page()) if mine else None
+            showing = mine and not workspace.screen and workspace.content.get_visible_child_name() == 'pages'
+            any_current = False
+            for index, page in enumerate(pages):
+                item = row.session_buttons.get(page)
+                if item is None:
+                    item = row.session_buttons[page] = self.session_item(row.workspace, page)
+                    row.sessions.pack_start(item, False, False, 0)
+                row.sessions.reorder_child(item, index)
+                if item.name.get_text() != page.tab_title.get_text():
+                    item.name.set_text(page.tab_title.get_text())
+                done = getattr(page.term, 'turn_done', False) and page is not current
+                item.dot.get_style_context().add_class('attention') if done else item.dot.get_style_context().remove_class('attention')
+                is_current = showing and page is current
+                any_current = any_current or is_current
+                item.get_style_context().add_class('current') if is_current else item.get_style_context().remove_class('current')
+            row.sessions.set_visible(bool(pages))
+            row.get_style_context().add_class('has-current') if any_current else row.get_style_context().remove_class('has-current')
+
+    def session_item(self, workspace, page):
+        """A sidebar row for one open session: its tab's dot and name; clicking it shows that tab."""
+        item = Gtk.Button()
+        item.get_style_context().add_class('sidebar-session')
+        box = Gtk.Box(spacing=8)
+        item.dot = label(page.tab_dot_label.get_text() or '●')
+        for name in page.tab_dot:
+            item.dot.get_style_context().add_class(name)
+        item.name = label(page.tab_title.get_text(), 'session-name')
+        item.name.set_ellipsize(Pango.EllipsizeMode.END)
+        box.pack_start(item.dot, False, False, 0)
+        box.pack_start(item.name, True, True, 0)
+        item.add(box)
+        sidebar_tip(item, page.handle.tip)
+        item.connect('clicked', lambda _: self.open_session_page(workspace, page))
+        item.show_all()
+        return item
+
+    def open_session_page(self, workspace, page):
+        if page not in workspace.pages():
+            return
+        if workspace.screen:
+            workspace.show_screen(None)
+        workspace.select_page(page)
+        workspace.page_switched(page)
+
+    def project_visible(self, row):
+        """The sidebar filter: Home always; a project whose name or open session matches the text; with Projects
+        collapsed, only the selected project."""
+        workspace = getattr(row, 'workspace', None)
+        if workspace is None or workspace.scratch:
+            return True
+        if row.gone:
+            return False
+        text = self.project_filter.get_text().strip().lower()
+        if text:
+            names = [workspace.project['name']] + [t.page.tab_title.get_text() for t in workspace.terminals()]
+            names += [r.get('name') or '' for r in (workspace.saved or [])] if not workspace.started else []
+            return any(text in name.lower() for name in names)
+        return not self.projects_collapsed or row is self.project_list.get_selected_row()
+
+    def filter_projects(self):
+        self.project_list.invalidate_filter()
+        workspace = self.current_workspace()
+        if workspace is not None:
+            self.render_sidebar_sessions(workspace)
+
+    def toggle_projects(self):
+        """Fold the Projects section to the selected project, or open it again."""
+        self.projects_collapsed = not self.projects_collapsed
+        self.section_arrow.set_text('▸' if self.projects_collapsed else '▾')
+        self.project_list.invalidate_filter()
 
     def set_header(self, title=None, subtitle=None):
         """The header's one-line title: a name, then the folder in a pill. None keeps the current value."""
@@ -10314,30 +19039,6 @@ class Window(Gtk.ApplicationWindow):
         if subtitle is not None and self.header_path.get_text() != subtitle:
             self.header_path.set_text(subtitle)
             self.header_path.set_tooltip_text(subtitle)
-
-    def set_mode(self, mode):
-        """Show the Terminal view or the Agent view. Agent sessions only start once the Agent view is opened."""
-        self.mode = mode
-        agents = mode == 'agents'
-        self.views.set_visible_child_name(mode)
-        for widget in (self.sidebar_toggle, self.home_button, *self.group_buttons.values(), *self.screen_buttons.values()):
-            widget.set_visible(agents)
-        self.view_switch.set_visible(not agents)  # The Agent view goes back with ⌂.
-        for name, choice in self.view_buttons.items():
-            context = choice.get_style_context()
-            context.add_class('current') if name == mode else context.remove_class('current')
-        for child in self.header_icon.get_children():
-            child.destroy()
-        self.header_icon.pack_start(icon_image('agents' if agents else 'terminal', 15, self), False, False, 0)
-        self.header_icon.show_all()
-        if agents:
-            row = self.project_list.get_selected_row()
-            if row:
-                self.show_project(row.workspace)
-        else:
-            self.set_header('Terminal', display_path(self.terminal_view.project['path']))
-            self.terminal_view.start()
-            self.update_status()
 
     # Persistence
 
@@ -10378,14 +19079,6 @@ class Window(Gtk.ApplicationWindow):
 
     # Projects
 
-    def list_header(self, row, before):
-        # Home sits above the imported projects; label where the projects begin.
-        if not row.workspace.scratch and (before is None or before.workspace.scratch):
-            if row.get_header() is None:
-                row.set_header(label('PROJECTS', 'list-header'))
-        elif row.get_header() is not None:
-            row.set_header(None)
-
     def add_project(self, project, scratch=False):
         workspace = Workspace(self, dict(project), scratch)
         if not scratch:
@@ -10394,19 +19087,28 @@ class Window(Gtk.ApplicationWindow):
         row = Gtk.ListBoxRow()
         row.workspace = workspace
         workspace.row = row
-        outer = Gtk.Box(spacing=8)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        name = label(project['name'])
+        # One line (icon, name, session count); the selected project's open sessions under it; Home carries the
+        # Projects section header, so the header stays even when the section is folded.
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        line = Gtk.Box(spacing=9)
+        line.get_style_context().add_class('project-line')
+        line.pack_start(icon_image('home' if scratch else 'folder', 15, self), False, False, 0)
+        name = label(project['name'], 'project-name')
         name.set_ellipsize(Pango.EllipsizeMode.END)
-        box.pack_start(name, False, False, 0)
-        detail = label('~  no project needed' if scratch else display_path(project['path']), 'muted')
-        detail.set_ellipsize(Pango.EllipsizeMode.START)
-        box.pack_start(detail, False, False, 0)
-        outer.pack_start(box, True, True, 0)
+        line.pack_start(name, True, True, 0)
         row.badge = label('', 'badge')
+        row.badge.set_xalign(0.5)
         row.badge.set_valign(Gtk.Align.CENTER)
-        outer.pack_end(row.badge, False, False, 0)
-        row.detail = detail
+        line.pack_end(row.badge, False, False, 0)
+        outer.pack_start(line, False, False, 0)
+        row.sessions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        row.sessions.set_no_show_all(True)
+        row.session_buttons = {}
+        row.gone = False
+        outer.pack_start(row.sessions, False, False, 0)
+        if scratch:
+            outer.pack_start(self.section_button, False, False, 0)
+        row.name_label = row.detail = name
         row.add(outer)
         row.show_all()
         self.project_list.add(row)
@@ -10423,12 +19125,39 @@ class Window(Gtk.ApplicationWindow):
         row.badge.set_visible(bool(count or saved))
         row.badge.get_style_context().add_class('live') if count else row.badge.get_style_context().remove_class('live')
         missing = not os.path.isdir(workspace.project['path'])
+        # A deleted folder takes its project out of the sidebar (still saved, back when the folder is), unless
+        # something there is still running or unsaved.
+        gone = missing and not workspace.scratch and not any(getattr(t, 'pid', None) for t in workspace.terminals()) and not workspace.unsaved()
+        if gone != row.gone:
+            row.gone = gone
+            self.project_list.invalidate_filter()
+            if gone and row is self.project_list.get_selected_row():
+                self.project_list.select_row(self.scratch.row)
         context = row.detail.get_style_context()
         context.add_class('missing') if missing else context.remove_class('missing')
-        row.set_tooltip_text(('Terminals and agents in your home folder, without importing a project' if workspace.scratch else workspace.project['path'])
+        sidebar_tip(row, ('Terminals and agents in your home folder, without importing a project' if workspace.scratch else workspace.project['path'])
                              + ('\n\nFolder not found' if missing else '') + '\n\nRight-click for options')
         if workspace is self.current_workspace():
             self.update_status()
+
+    def update_app_status(self):
+        """The header's status line: green while sessions run in any project, muted otherwise."""
+        if self.closing:
+            return False
+        running = sum(1 for workspace in [self.scratch, *self.workspaces.values()] for term in workspace.terminals()
+                      if getattr(term, 'pid', None))
+        self.app_status.set_text(f'{running} session{"" if running == 1 else "s"} running' if running else 'No sessions running')
+        context = self.app_status.get_style_context()
+        (context.add_class if running else context.remove_class)('live')
+        return True
+
+    def check_project_folders(self):
+        """Hide a project as soon as its folder is deleted, and show it again when the folder is back."""
+        if self.closing:
+            return False
+        for workspace in list(self.workspaces.values()):
+            self.update_project_row(workspace)
+        return True
 
     def import_project(self):
         dialog = Gtk.FileChooserNative(title='Import project folder', transient_for=self, action=Gtk.FileChooserAction.SELECT_FOLDER, accept_label='Import')
@@ -10439,26 +19168,22 @@ class Window(Gtk.ApplicationWindow):
             self.open_project(path)
 
     def open_project(self, path):
-        if self.mode != 'agents':
-            self.set_mode('agents')
         path = str(Path(path).resolve())
         workspace = self.workspaces.get(path)
         row = workspace.row if workspace else self.add_project({'name': Path(path).name or path, 'path': path})
+        self.update_project_row(row.workspace)  # A folder that just came back is listed again.
         self.project_list.select_row(row)
         self.persist()
         return row.workspace
 
     def current_workspace(self):
-        if getattr(self, 'mode', 'agents') == 'terminal':
-            return self.terminal_view
         row = self.project_list.get_selected_row()
         return row.workspace if row else None
 
     def show_project(self, workspace):
+        if self.projects_collapsed:
+            self.project_list.invalidate_filter()  # The folded section shows the selected project.
         self.stack.set_visible_child(workspace)
-        if self.mode != 'agents':
-            self.persist()
-            return
         self.set_header(workspace.project['name'], display_path(workspace.project['path']) + ('  ·  no project' if workspace.scratch else ''))
         if os.path.isdir(workspace.project['path']):
             workspace.start()
@@ -10484,6 +19209,72 @@ class Window(Gtk.ApplicationWindow):
         for name, tool in self.screen_buttons.items():
             tool.set_active(bool(workspace) and workspace.screen == name)
         self.syncing_screens = False
+
+    def chat_view_on(self):
+        return bool(self.settings.get('chat_view', True))
+
+    def apply_chat_view(self, term):
+        """Show or hide the chat over one agent tab to match the header's switch. Under the chat the terminal keeps running
+        (the CLI is what answers), but can't be clicked or focused, so nothing is typed into it by accident."""
+        chat = getattr(term.page, 'chat', None)
+        if chat is None:
+            return
+        on = self.chat_view_on()
+        term.set_sensitive(not on)
+        term.page.scrollbar.set_visible(not on)
+        chat.set_visible(on)
+        if not on and term.page.get_mapped():
+            term.grab_focus()
+
+    def view_toggled(self, tool, chat):
+        if self.syncing_view:
+            return
+        self.set_chat_view(chat if tool.get_active() else self.chat_view_on())  # The shown side clicked again stays shown.
+
+    def sync_view_buttons(self):
+        self.syncing_view = True
+        for chat, button in self.view_buttons.items():
+            button.set_active(chat == self.chat_view_on())
+        self.syncing_view = False
+
+    def set_chat_view(self, on):
+        """The header's Chat / CLI switch (every agent tab follows it; shells always show their terminal)."""
+        self.settings['chat_view'] = bool(on)
+        self.sync_view_buttons()
+        for workspace in self.all_workspaces():
+            for term in workspace.terminals():
+                self.apply_chat_view(term)
+        self.persist()
+
+    def sync_appearance_button(self):
+        button = self.appearance_button
+        if button.get_child() is not None:
+            button.get_child().destroy()
+        button.icon_name = 'sun' if not LIGHT else 'moon'
+        button.add(icon_image(button.icon_name, 16, self))
+        button.show_all()
+        button.set_tooltip_text('Switch to Light' if not LIGHT else 'Switch to Dark')
+
+    def set_appearance(self, mode):
+        """The top bar's Light / Dark switch: kept in workspace.json and applied to everything open at once."""
+        global APPEARANCE
+        APPEARANCE = mode
+        self.settings['appearance'] = mode
+        self.get_application().apply_appearance(mode)  # Colors only: see App.apply_appearance().
+        self.sync_appearance_button()
+        self.save_setting('appearance', mode)  # Not persist(): that writes every session and view of every project.
+
+    def save_setting(self, key, value):
+        """Change one value of `settings` in workspace.json without gathering the workspaces' state again."""
+        try:
+            data = json.loads(STORE.read_text())
+            data.setdefault('settings', {})[key] = value
+            temp = STORE.with_suffix('.tmp')
+            temp.write_text(json.dumps(data, indent=2) + '\n')
+            temp.chmod(0o600)
+            temp.replace(STORE)
+        except (OSError, ValueError, AttributeError):
+            self.persist()  # No saved file yet, or one that can't be patched: write it whole.
 
     def set_format_on_save(self, value):
         self.settings['format_on_save'] = value
@@ -10526,6 +19317,8 @@ class Window(Gtk.ApplicationWindow):
             editor.close()
         for note in workspace.note_pages():
             note.close()
+        for page in workspace.api_pages():
+            page.close()
         if workspace.explorer:
             workspace.explorer.destroy_monitors()
         self.project_list.remove(workspace.row)
@@ -10533,7 +19326,8 @@ class Window(Gtk.ApplicationWindow):
         self.stack.remove(workspace)
         workspace.destroy()
         rows = self.project_list.get_children()
-        self.project_list.select_row(rows[min(index, len(rows) - 1)])
+        shown = [r for r in rows if not r.gone]
+        self.project_list.select_row(next((r for r in rows[index:] if not r.gone), shown[-1]))
         self.persist()
 
     def ask_text(self, title, text, hint=None, action='Rename'):
@@ -10558,10 +19352,77 @@ class Window(Gtk.ApplicationWindow):
         name = self.ask_text('Rename project', workspace.project['name'])
         if name:
             workspace.project['name'] = name
-            workspace.row.get_child().get_children()[0].get_children()[0].set_text(name)
+            workspace.row.name_label.set_text(name)
             if workspace is self.current_workspace():
                 self.set_header(name)
             self.persist()
+
+    def capture_screen(self):
+        """Screenshot: grab every monitor exactly as it is (Nocturne included, never moved or hidden), then open the
+        capture over them."""
+        if self.capture:
+            return
+        self.capture = True  # Grabbing; the ScreenCapture once it is open.
+        self.capture_asked = False
+        log('screenshot', f'start · {os.environ.get("XDG_SESSION_TYPE", "?")} · {os.environ.get("XDG_CURRENT_DESKTOP", "?")} · monitors '
+            + ', '.join(f'{g.width}×{g.height}+{g.x}+{g.y}' for g in monitor_geometries()))
+        GLib.idle_add(self.start_grab)
+
+    def start_grab(self):
+        try:
+            grab_screen(self.capture_ready)
+        except Exception as error:  # Whatever fails, the capture must end and say why.
+            log('error', f'screenshot: {error!r}')
+            self.capture_ready(None, str(error))
+        return False
+
+    def capture_ready(self, shot, error):
+        if self.capture is not True:
+            return  # Not waiting for a grab.
+        if shot is None and error == CAPTURE_REFUSED and not self.capture_asked:
+            # The first time, GNOME asks whether Nocturne may take screenshots, and it shows that dialog only for the
+            # focused app. So ask once more when Nocturne has the focus.
+            self.capture_asked = True
+            log('screenshot', 'refused: asking again with Nocturne focused, so the desktop can ask for permission')
+            self.present()
+            self.when_focused(self.start_grab)
+            return
+        if shot is not None:
+            try:
+                self.capture = ScreenCapture(self, shot)
+                log('screenshot', f'overlay open on {len(self.capture.screens)} monitor(s), scale {self.capture.scale:g}')
+                return
+            except Exception as failure:
+                log('error', f'screenshot overlay: {failure!r}')
+                shot, error = None, str(failure)
+        self.capture = None
+        if error == 'cancelled':
+            log('screenshot', 'cancelled')
+        elif error == CAPTURE_REFUSED:
+            log('error', 'screenshot: refused even with Nocturne focused')
+            self.message('The desktop did not allow Nocturne to take a screenshot.\n\n'
+                         'If you chose Deny when it asked, allow it again with:\n\n'
+                         'gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore '
+                         '--object-path /org/freedesktop/impl/portal/PermissionStore '
+                         f'--method org.freedesktop.impl.portal.PermissionStore.SetPermission screenshot true screenshot {CAPTURE_APP_ID} "[\'yes\']"')
+        else:
+            log('error', f'screenshot: {error}')
+            self.message(f'Could not take a screenshot.\n\n{error}')
+
+    def when_focused(self, then, waited=0):
+        """Run then() once this window has the focus (the desktop shows permission dialogs only for the focused app),
+        or after 2 seconds anyway."""
+        if self.is_active() or waited >= 2000:
+            then()
+            return
+        GLib.timeout_add(50, lambda: self.when_focused(then, waited + 50) and False)
+
+    def capture_done(self, capture, text):
+        if self.capture is capture:
+            self.capture = None
+        self.present()  # Nocturne never moved: this only hands the focus back.
+        if text:
+            self.notify(text)
 
     def open_gitkraken(self, workspace):
         """Open the project in GitKraken; offer to install it from Flathub when it is missing."""
@@ -10595,6 +19456,8 @@ class Window(Gtk.ApplicationWindow):
     def match_codex(self):
         """Codex picks its own session id, so adopt each new rollout into the tab that started it:
         same folder, and the most recent Codex tab launched before the rollout began."""
+        if not hasattr(self, 'scratch'):
+            return True
         workspaces = [self.scratch, *self.workspaces.values()]
         pending = [t for w in workspaces for t in w.terminals() if t.kind == 'codex' and not t.session['id']]
         if not pending:
@@ -10617,17 +19480,24 @@ class Window(Gtk.ApplicationWindow):
     def project_menu(self, _, event):
         if event.button != Gdk.BUTTON_SECONDARY:
             return False
-        row = self.project_list.get_row_at_y(int(event.y))
+        clicked = row = Gtk.get_event_widget(event)  # The row under the click, also when it lands on a session row inside it.
+        while row is not None and not isinstance(row, Gtk.ListBoxRow):
+            row = row.get_parent()
         if row is None:
             return False
         workspace = row.workspace
+        # On a session row, "Remove from list" means that session, never its project.
+        session = next((page for page, item in row.session_buttons.items() if clicked is item or clicked.is_ancestor(item)), None)
         menu = Gtk.Menu()
         items = [(f'New {AGENTS[k]["label"]} session', lambda _, k=k: (self.project_list.select_row(row), workspace.new_session(k))) for k in AGENTS]
         items += [None, ('Open folder', lambda _: Gio.AppInfo.launch_default_for_uri(Path(workspace.project['path']).as_uri(), None)),
                   ('Open in GitKraken', lambda _: self.open_gitkraken(workspace))]
         if not workspace.scratch:
-            items += [('Rename…', lambda _: self.rename_project(workspace)),
-                      ('Remove from list', lambda _: self.remove_project(workspace))]
+            items += [('Rename…', lambda _: self.rename_project(workspace))]
+        if session:
+            items += [('Remove from list', lambda _: workspace.close_session(session.term))]
+        elif not workspace.scratch:
+            items += [('Remove from list', lambda _: self.remove_project(workspace))]
         for item in items:
             if item is None:
                 menu.append(Gtk.SeparatorMenuItem())
@@ -10676,7 +19546,7 @@ class Window(Gtk.ApplicationWindow):
             item.connect('activate', callback)
             menu.append(item)
         if not term.get_has_selection() and term.kind != 'shell':
-            hint = Gtk.MenuItem(label='Tip: hold Shift while dragging to select inside Claude / Codex')
+            hint = Gtk.MenuItem(label='Tip: hold Shift while dragging to select inside Claude / Codex / Gemini')
             hint.set_sensitive(False)
             menu.append(Gtk.SeparatorMenuItem())
             menu.append(hint)
@@ -10694,14 +19564,203 @@ class Window(Gtk.ApplicationWindow):
 
     def update_status(self):
         workspace = self.current_workspace()
-        self.status_keys.set_visible(bool(workspace and workspace.plain))
-        if workspace and workspace.plain:
-            count = len(workspace.terminals())
-            self.status.set_text(f'●  {count} terminal{"" if count == 1 else "s"}  ·  new ones start in {display_path(workspace.project["path"])}')
+        self.status_keys.set_visible(False)
+        # The folder is not repeated here: the channel header already names it.
+        self.status.set_text('Ctrl+Shift+O  Import      Ctrl+Shift+T  Shell      '
+                             'Ctrl+Shift+N  Nocturne Agent      Ctrl+Shift+L / X / M  Claude / Codex / Gemini      Ctrl+Shift+R  Rename      Ctrl+Shift+F  Find      Ctrl+Shift+A  Home      Ctrl+Shift+E  Explorer      Ctrl+Shift+J  Notes      Ctrl+Shift+G  Changes      Ctrl+Shift+H  Skills      Ctrl+Shift+S  Screenshot      Ctrl+Shift+C / V  Copy / Paste')
+
+    # Memory
+
+    def update_memory_button(self, memory=None):
+        memory = memory or read_meminfo()
+        if memory and memory['total']:
+            self.memory_button.set_label(f'Memory {memory["used"] / 2 ** 30:.1f} / {memory["total"] / 2 ** 30:.0f} GB')
+            context = self.memory_button.get_style_context()
+            share = memory['available'] / memory['total']
+            context.remove_class('warn'), context.remove_class('del')
+            if share < .15:
+                context.add_class('del' if share < .07 else 'warn')
+        self.memory_button.set_visible(bool(memory))
+        return True
+
+    def show_memory_report(self):
+        """The footer's memory button: what uses memory, per Nocturne session, app and desktop service, refreshed while open."""
+        if self.memory_popover is None:
+            self.memory_popover = Gtk.Popover(relative_to=self.memory_button, position=Gtk.PositionType.TOP)
+            self.memory_popover.get_style_context().add_class('memory-report')
+            self.memory_popover.connect('closed', lambda _: setattr(self, 'memory_timer', None))
+            self.memory_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.memory_body.set_size_request(470, -1)
+            self.memory_popover.add(self.memory_body)
+            self.memory_body.pack_start(label('Reading memory…', 'muted'), False, False, 8)
+            self.memory_body.show_all()
+        self.memory_popover.popup()
+        self.memory_timer = object()
+        self.refresh_memory_report(self.memory_timer)
+
+    def refresh_memory_report(self, timer):
+        if timer is not getattr(self, 'memory_timer', None):
             return
-        where = f'●  {display_path(workspace.project["path"])}' + ('  (no project)' if workspace.scratch else '') if workspace else '●  No project'
-        self.status.set_text(f'{where}      Ctrl+Shift+O  Import      Ctrl+Shift+T  Shell      '
-                             'Ctrl+Shift+N  Nocturne Agent      Ctrl+Shift+L / X  Claude / Codex      Ctrl+Shift+R  Rename      Ctrl+Shift+F  Find      Ctrl+Shift+A  Terminal      Ctrl+Shift+E  Explorer      Ctrl+Shift+J  Notes      Ctrl+Shift+G / K  Changes / GitKraken      Ctrl+Shift+H  Skills      Ctrl+Shift+C / V  Copy / Paste')
+        def read():
+            report = memory_report()
+            GLib.idle_add(lambda: self.render_memory_report(report, timer) and False)
+        threading.Thread(target=read, daemon=True).start()
+
+    def memory_sessions(self):
+        """Live terminal tabs by the pid of their session's shell: (workspace, term)."""
+        return {term.pid: (workspace, term) for workspace in self.all_workspaces() for term in workspace.terminals()
+                if getattr(term, 'ready', False) and getattr(term, 'pid', None)}
+
+    def render_memory_report(self, report, timer=None):
+        if timer is not None and timer is not getattr(self, 'memory_timer', None):
+            return
+        memory, sessions = report['memory'], self.memory_sessions()
+        if memory:
+            self.update_memory_button(memory)
+        old = getattr(self, 'memory_scroll', None)
+        offset = old.get_vadjustment().get_value() if old is not None and old.get_parent() else 0  # Kept across refreshes.
+        g_clear(self.memory_body)
+        body = self.memory_body
+        if memory:
+            head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            head.set_margin_start(10), head.set_margin_end(10), head.set_margin_bottom(6)
+            head.pack_start(label(f'{size_text(memory["used"])} used of {size_text(memory["total"])}', 'memory-total'), False, False, 0)
+            swap = f' · swap {size_text(memory["swap_used"])} of {size_text(memory["swap"])}' if memory['swap'] else ''
+            head.pack_start(label(f'{size_text(memory["available"])} available{swap}', 'muted'), False, False, 0)
+            bar = Gtk.ProgressBar(fraction=min(1, memory['used'] / max(1, memory['total'])))
+            bar.get_style_context().add_class('memory-usage')
+            share = memory['available'] / max(1, memory['total'])
+            if share < .15:
+                bar.get_style_context().add_class('del' if share < .07 else 'warn')
+            head.pack_start(bar, False, False, 4)
+            body.pack_start(head, False, False, 0)
+        listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, max_content_height=430)
+        scroll.add(listing)
+        body.pack_start(scroll, True, True, 0)
+        self.memory_scroll = scroll
+        if offset:
+            # The refresh rebuilds the list every 5 s; put it back where the user scrolled once it has its new height.
+            adjustment = scroll.get_vadjustment()
+
+            def restore(adj):
+                if adj.get_upper() - adj.get_page_size() > 0:
+                    adj.disconnect(adj.restore_handler)
+                    adj.set_value(min(offset, adj.get_upper() - adj.get_page_size()))
+            adjustment.restore_handler = adjustment.connect('changed', restore)
+        own, units, desktop = memory_groups(report, sessions)
+        counted = sum(process['bytes'] for process in report['processes'])
+        apps = {}  # One row per app name: Chrome runs in two scopes.
+        for group in units:
+            name = 'Nocturne' if group['own'] else self.app_name(group['unit'])
+            row = apps.setdefault(name, dict(group, units=[], pids=[], bytes=0, names={}))
+            row['units'].append(group['unit'])
+            row['pids'] += group['pids']
+            row['bytes'] += group['bytes']
+            for process, size in group['names'].items():
+                row['names'][process] = row['names'].get(process, 0) + size
+        if own:
+            listing.pack_start(label('NOCTURNE SESSIONS', 'menu-header'), False, False, 0)
+            for group in own:
+                workspace, term = group['session']
+                agent = term.kind in SLEEP_KINDS and term.session.get('id')
+                listing.pack_start(self.memory_row(
+                    term.page.tab_title.get_text(), f'{workspace.project["name"]} · {self.memory_names(group)}', group['bytes'],
+                    lambda _, w=workspace, t=term, a=agent: self.stop_memory_session(w, t, a),
+                    'Stops the CLI; opening the tab resumes the conversation.' if agent else 'Ends what runs in this tab and closes it.',
+                    AGENTS.get(term.kind, AGENTS['shell'])['style']), False, False, 0)
+        if apps:
+            listing.pack_start(label('APPS', 'menu-header'), False, False, 0)
+            for name, group in sorted(apps.items(), key=lambda item: -item[1]['bytes']):
+                stop = None if group['own'] or group['unit'].startswith('libpod-') else \
+                    (lambda _, g=group, n=name: self.stop_memory_app(g['units'], n))
+                listing.pack_start(self.memory_row(name, self.memory_names(group), group['bytes'], stop,
+                                                   None if stop else 'Nocturne itself.' if group['own'] else 'Stop it with podman.'),
+                                   False, False, 0)
+        if desktop or memory:
+            listing.pack_start(label('DESKTOP AND SYSTEM', 'menu-header'), False, False, 0)
+            for group in desktop[:6]:
+                name = 'System services' if group['unit'] == 'system' else self.app_name(group['unit'])
+                listing.pack_start(self.memory_row(name, self.memory_names(group), group['bytes']), False, False, 0)
+            rest = desktop[6:]
+            if rest:
+                listing.pack_start(self.memory_row(f'{len(rest)} more services', 'desktop and background',
+                                                   sum(g['bytes'] for g in rest)), False, False, 0)
+            if memory and memory['used'] > counted:
+                listing.pack_start(self.memory_row('Kernel, caches and shared memory', 'not part of any process',
+                                                   memory['used'] - counted), False, False, 0)
+        body.show_all()
+        if timer is not None and self.memory_popover.get_visible():
+            GLib.timeout_add_seconds(3, lambda: self.refresh_memory_report(timer) and False)
+
+    def memory_names(self, group):
+        names = sorted(group['names'], key=lambda name: -group['names'][name])
+        count = len(group['pids'])
+        return f'{count} process{"es" if count != 1 else ""} · ' + ', '.join(names[:3]) + (' …' if len(names) > 3 else '')
+
+    def app_name(self, unit):
+        """An app's own name from its desktop file (Google Chrome), else its id's last part (com.slack.Slack → Slack)."""
+        app = unit_app(unit)
+        cache = self.__dict__.setdefault('app_names', {})
+        if app not in cache:
+            info = None
+            for candidate in (app, app.lower()):
+                try:
+                    info = Gio.DesktopAppInfo.new(candidate + '.desktop')
+                except TypeError:
+                    info = None
+                if info:
+                    break
+            cache[app] = info.get_name() if info else \
+                'Podman container' if unit.startswith('libpod-') else 'Nocturne terminal' if unit.startswith('nocturne-') else app.split('.')[-1] if app.count('.') >= 2 else app
+        return cache[app]
+
+    def memory_row(self, name, detail, size, stop=None, tip=None, dot=None):
+        row = Gtk.Box(spacing=10)
+        row.get_style_context().add_class('memory-row')
+        if dot:
+            row.pack_start(label('●', dot), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        title = label(name, 'memory-name')
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.set_max_width_chars(34)
+        hint = label(detail, 'menu-hint')
+        hint.set_ellipsize(Pango.EllipsizeMode.END)
+        hint.set_max_width_chars(46)
+        text.pack_start(title, False, False, 0), text.pack_start(hint, False, False, 0)
+        row.pack_start(text, True, True, 0)
+        amount = label(size_text(size), 'memory-size')
+        amount.set_valign(Gtk.Align.CENTER)
+        row.pack_start(amount, False, False, 0)
+        if stop:
+            action = button('Stop', stop, 'outline')
+            action.set_valign(Gtk.Align.CENTER)
+            row.pack_start(action, False, False, 0)
+            row.stop = action
+        if tip:
+            row.set_tooltip_text(tip)
+        return row
+
+    def stop_memory_session(self, workspace, term, agent):
+        self.memory_popover.popdown()
+        title = term.page.tab_title.get_text()
+        if not self.confirm(f'Stop {title}?\n\n' + ('Its CLI stops and the tab stays: opening it resumes the conversation.' if agent
+                                                     else 'Everything running in this tab stops and the tab closes.')):
+            return
+        if term.ready and term.pid:
+            if agent:
+                workspace.sleep_session(term)
+            else:
+                signal_session(term.pid, signal.SIGHUP)
+            log('memory', f'stopped a {term.kind} session from the memory report')
+
+    def stop_memory_app(self, units, name):
+        self.memory_popover.popdown()
+        if not self.confirm(f'Stop {name}?\n\nAll of its windows and processes close, and unsaved work in it may be lost.'):
+            return
+        for unit in units:
+            log('memory', f'stopping {unit} from the memory report')
+            stop_unit(unit, lambda error: error and self.message(f'Could not stop {name}: {error}'))
 
     # Skills and hooks
 
@@ -10718,19 +19777,62 @@ class Window(Gtk.ApplicationWindow):
         if not self.approving:
             for request in sorted((root / 'approvals').glob('*.json')):
                 if request.name != 'refused.json' and request.stem not in self.answered:
+                    try:
+                        ask = json.loads(request.read_text())
+                        expires = ask.get('expires') if isinstance(ask, dict) else None
+                        if not isinstance(expires, (int, float)) or isinstance(expires, bool):
+                            expires = request.stat().st_mtime + 120
+                        if expires <= time.time():
+                            request.unlink(missing_ok=True)
+                            request.with_suffix('.answer').unlink(missing_ok=True)
+                            continue
+                        term_id = ask.get('term') if isinstance(ask, dict) else None
+                        if term_id and not any(term.term_id == term_id and not term.deferred
+                                               for workspace in self.all_workspaces() for term in workspace.terminals()):
+                            continue
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        request.unlink(missing_ok=True)
+                        continue
                     self.answer_approval(request)
                     break
-        marks = {}
-        for path in (root / 'turns').iterdir() if (root / 'turns').is_dir() else []:
+        marks, adopted = {}, False
+        terms = (term for workspace in self.all_workspaces() for term in workspace.terminals()) if hasattr(self, 'scratch') else ()
+        for term in terms:
+            if term.kind == 'shell' or term.deferred:
+                continue
+            path = root / 'turns' / term.term_id
             try:
-                marks[path.name] = path.stat().st_mtime
+                marks[term.term_id] = term.turn_end_at = path.stat().st_mtime
             except OSError:
                 pass
+            followed = followed_session(term, root)
+            if followed:
+                term.session['id'] = followed
+                adopted = True
         if self.turn_marks is not None:
             for term_id, at in marks.items():
                 if self.turn_marks.get(term_id) != at:
                     self.turn_ended(term_id)
         self.turn_marks = marks  # Markers from before this window opened are old news.
+        if adopted:
+            self.persist()  # A cleared conversation is the one a restart resumes.
+        return True
+
+    def sleep_idle_agents(self):
+        """Idle Claude, Codex and Gemini tabs hold 200-400 MB each, and unused shells add up: stop the ones left idle, except
+        the tab on screen."""
+        now, current = time.time(), self.current_workspace()
+        for workspace in self.all_workspaces():
+            shown = workspace.terminal() if workspace is current else None
+            for term in workspace.terminals():
+                if not term.ready or term.deferred or term.transient or term is shown or getattr(term, 'sleeping', False):
+                    continue
+                if term.kind in SLEEP_KINDS:
+                    idle = term.session.get('id') and agent_idle(term, now) and not session_busy(term.pid)
+                else:
+                    idle = term.kind == 'shell' and shell_idle(term, now)
+                if idle:
+                    workspace.sleep_session(term)
         return True
 
     def answer_approval(self, request):
@@ -10740,14 +19842,24 @@ class Window(Gtk.ApplicationWindow):
             ask = json.loads(request.read_text())
         except (OSError, ValueError):
             return
+        if not isinstance(ask, dict):
+            return
+        if isinstance(ask.get('expires'), (int, float)) and ask['expires'] <= time.time():
+            request.unlink(missing_ok=True)
+            return
         project = os.path.basename(ask.get('project') or '') or 'a project'
         self.approving = True
+        self.approval_ask = {'id': request.stem, 'agent': AGENTS.get(ask.get('cli'), AGENTS['codex'])['label'], 'project': project,
+                             'command': str(ask.get('command', ''))[:600], 'title': str(ask.get('title', ''))[:120],
+                             'reason': str(ask.get('reason', ''))[:400]}
         try:
             allowed = self.confirm(f'{AGENTS.get(ask.get("cli"), AGENTS["codex"])["label"]} in {project} wants to run:\n\n'
-                                   f'{ask.get("command", "")[:600]}\n\n{ask.get("title", "")}: {ask.get("reason", "")[:400]}\n\nAllow it?')
+                                   f'{ask.get("command", "")[:600]}\n\n{ask.get("title", "")}: {ask.get("reason", "")[:400]}\n\nAllow it?',
+                                   hold=lambda dialog: setattr(self, 'approval_dialog', dialog))
         finally:
             self.approving = False
-        if not request.exists():
+            self.approval_ask = self.approval_dialog = None
+        if not request.exists() or (isinstance(ask.get('expires'), (int, float)) and ask['expires'] <= time.time()):
             self.notify('That approval request timed out, so the command was refused.')
             return
         try:
@@ -10755,20 +19867,39 @@ class Window(Gtk.ApplicationWindow):
         except OSError:
             pass
 
+    def phone_approval(self):
+        """The approval Nocturne's dialog is asking right now, for the paired phone."""
+        return dict(self.approval_ask) if self.approval_ask and self.approval_dialog else None
+
+    def phone_answer_approval(self, ident, allow):
+        """Answer the open approval dialog from the phone, as clicking OK or Cancel does."""
+        if not self.approval_ask or not self.approval_dialog or self.approval_ask['id'] != ident:
+            return {'error': 'That approval was already answered or timed out.'}
+        log('phone', f'approval {"allowed" if allow else "refused"} from the phone')
+        self.approval_dialog.response(Gtk.ResponseType.OK if allow else Gtk.ResponseType.CANCEL)
+        return {'ok': True}
+
+    def shown_on_desktop(self, workspace, term):
+        """The user is looking at this tab in Nocturne right now."""
+        return (self.is_active() and workspace is self.current_workspace() and not workspace.screen
+                and workspace.terminal() is term)
+
     def turn_ended(self, term_id):
         """An agent finished its turn: mark its tab when the user is not looking at it."""
         for workspace in self.all_workspaces():
             for term in workspace.terminals():
                 if getattr(term, 'term_id', None) != term_id:
                     continue
-                term.active_at = time.time()
-                workspace.queue_strip()  # Re-sorts the sessions panel: the latest active comes first.
-                shown = (self.is_active() and self.mode == 'agents' and workspace is self.current_workspace() and not workspace.screen
-                         and workspace.terminal() is term)
+                workspace.queue_strip()
+                shown = self.shown_on_desktop(workspace, term)
                 if not shown:
                     term.turn_done = True
                     workspace.queue_strip()
+                    if term.kind in PHONE_KINDS and not term.transient and getattr(self, 'phone', None):
+                        self.phone.push(f'{AGENTS[term.kind]["label"]} finished',
+                                        f'{workspace.project["name"]} · {term.page.tab_title.get_text()}', ChromeBridge.tab_id(term))
                     self.notify(f'{term.page.tab_title.get_text()} in {workspace.project["name"]} finished its turn')
+                workspace.load_titles(force=True)
                 return
 
     def message(self, text):
@@ -10776,14 +19907,16 @@ class Window(Gtk.ApplicationWindow):
         dialog.run()
         dialog.destroy()
 
-    def confirm(self, text):
+    def confirm(self, text, hold=None):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.OK_CANCEL, text=text)
+        if hold:
+            hold(dialog)  # The paired phone can answer an approval dialog (phone_answer_approval()).
         result = dialog.run() == Gtk.ResponseType.OK
         dialog.destroy()
         return result
 
     def confirm_window_close(self, *_):
-        workspaces = [self.terminal_view, self.scratch, *self.workspaces.values()]
+        workspaces = self.all_workspaces()
         if not self.settle_unsaved([e for w in workspaces for e in w.unsaved()]):
             return True
         running = sum(len(w.terminals()) for w in workspaces)
@@ -10791,8 +19924,11 @@ class Window(Gtk.ApplicationWindow):
             return True
         for workspace in workspaces:
             workspace.save_notes()  # Notes save themselves as you type; this writes the last half second.
+            workspace.save_api()
         self.persist()
         self.closing = True
+        self.bridge.stop()
+        self.phone.stop()
         return False
 
     def on_key(self, _, event):
@@ -10803,6 +19939,15 @@ class Window(Gtk.ApplicationWindow):
         editor = workspace.editor() if workspace and not workspace.screen else None
         note = workspace.note() if workspace and not workspace.screen else None
         focus = self.get_focus()
+        api = workspace.api_page() if workspace and not workspace.screen else None
+        chat_open = bool(term and getattr(term.page, 'chat', None) and term.page.chat.get_visible())
+        if mods == Gdk.ModifierType.CONTROL_MASK and isinstance(api, ApiRequest) and key in ('return', 'kp_enter') and focus and focus.is_ancestor(api):
+            api.send()  # Ctrl+Enter sends from anywhere in the request, the body included.
+            return True
+        if mods == Gdk.ModifierType.CONTROL_MASK and isinstance(api, ApiRequest) and key == 's' and focus and focus.is_ancestor(api):
+            api.save()  # Requests save as you edit; Ctrl+S just does it now.
+            api.flash('Saved')
+            return True
         if mods == Gdk.ModifierType.CONTROL_MASK and note and key == 's' and focus and focus.is_ancestor(note):
             note.save()  # Notes save as you type; Ctrl+S just does it now.
             note.flash('Saved')
@@ -10832,29 +19977,25 @@ class Window(Gtk.ApplicationWindow):
         if mods != (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
             return False
         if key == 'a':
-            self.set_mode('agents' if self.mode == 'terminal' else 'terminal')
-            return True
-        if self.mode == 'terminal' and key in ('n', 'l', 'x', 'e', 'i', 'g', 'k', 'h', 'j'):
-            return False  # Agent view shortcuts.
-        if self.mode == 'terminal' and key in ('page_up', 'page_down') and workspace:
-            count = workspace.tabs.get_n_pages()  # In the Terminal view these switch tabs rather than projects.
-            if count:
-                step = -1 if key == 'page_up' else 1
-                workspace.select_page(workspace.tabs.get_nth_page((workspace.tabs.get_current_page() + step) % count))
+            self.project_list.select_row(self.scratch.row)
             return True
         if key == 'o':
             self.import_project()
-        elif key in ('t', 'n', 'l', 'x') and workspace:
-            workspace.new_session({'t': 'shell', 'n': 'nocturne', 'l': 'claude', 'x': 'codex'}[key])
-        elif key in ('g', 'k', 'h') and workspace:
-            self.toggle_screen({'g': 'changes', 'k': 'gitkraken', 'h': 'agent-tools'}[key])
+        elif key in ('t', 'n', 'l', 'x', 'm') and workspace:
+            workspace.new_session({'t': 'shell', 'n': 'nocturne', 'l': 'claude', 'x': 'codex', 'm': 'gemini'}[key])
+        elif key in ('g', 'h') and workspace:
+            self.toggle_screen({'g': 'changes', 'h': 'agent-tools'}[key])
+        elif key == 's':
+            self.capture_screen()
         elif key == 'r' and term:
             workspace.rename_session(term)
         elif key == 'r' and note:
             note.title_entry.grab_focus()
+        elif key == 'r' and api:
+            api.name_entry.grab_focus()
         elif key == 'j' and workspace:
             workspace.show_notes()
-        elif key == 'f' and term and not workspace.screen:
+        elif key == 'f' and term and not workspace.screen and not chat_open:
             workspace.show_find()
         elif key == 'e' and workspace:
             workspace.toggle_explorer()
@@ -10862,14 +20003,19 @@ class Window(Gtk.ApplicationWindow):
             editor.format()
         elif key == 'w' and workspace and (term or editor or note):
             workspace.close_current()
+        elif key == 'c' and term and chat_open:
+            if isinstance(focus, (Gtk.TextView, Gtk.Label)):
+                focus.emit('copy-clipboard')  # The chat's text, not the terminal under it.
+        elif key == 'v' and term and chat_open:
+            term.page.chat.paste()
         elif key == 'c' and term:
             self.copy(term)
         elif key == 'v' and term:
             self.paste(term)
         elif key in ('page_up', 'page_down') and self.project_list.get_children():
-            rows = self.project_list.get_children()
+            rows = [r for r in self.project_list.get_children() if not r.gone]
             current = self.project_list.get_selected_row()
-            index = (current.get_index() if current else 0) + (-1 if key == 'page_up' else 1)
+            index = (rows.index(current) if current in rows else 0) + (-1 if key == 'page_up' else 1)
             self.project_list.select_row(rows[index % len(rows)])
         else:
             return False
@@ -10880,30 +20026,56 @@ class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id='io.nocturne.Terminal', flags=Gio.ApplicationFlags.NON_UNIQUE)
 
-    def apply_appearance(self):
-        """Re-read the desktop's style and fonts and restyle everything open: CSS, terminals, editors and icons."""
+    def apply_appearance(self, mode=None):
+        """Restyle everything open. Without `mode` the desktop's fonts are read again (they changed); with `mode` ('light' or
+        'dark', the top bar's switch) only the colors change, and only colors are touched: the CSS, the terminal palettes, the
+        editor scheme, the icons and the colors in the chat's label markup, all in place. Nothing is rebuilt, read from disk or
+        asked of git, so the switch costs GTK's own restyle and no more (it took 3 s when every chat row was drawn again)."""
+        global LIGHT
         before = (LIGHT, UI_FONT.to_string(), MONO_FONT.to_string())
-        read_appearance(self.interface)
+        if mode:
+            LIGHT = (os.environ.get('NOCTURNE_APPEARANCE') or mode) == 'light'
+        else:
+            read_appearance(self.interface)
         if (LIGHT, UI_FONT.to_string(), MONO_FONT.to_string()) == before:
             return
         log('appearance', f'{"light" if LIGHT else "dark"}, {UI_FONT.to_string()}, {MONO_FONT.to_string()}')
+        fonts = (UI_FONT.to_string(), MONO_FONT.to_string()) != before[1:]
+        shift = palette_shift(before[0])
         Gtk.Settings.get_default().set_property('gtk-application-prefer-dark-theme', not LIGHT)
         self.provider.load_from_data(themed_css())
-        retone_icons()
         for window in self.get_windows():
-            workspaces = set(getattr(window, 'workspaces', {}).values()) | {getattr(window, 'terminal_view', None)}
+            if hasattr(window, 'sync_appearance_button'):
+                window.sync_appearance_button()
+            composer = getattr(window, 'composer', None)
+            if composer is not None and composer.term is not None:
+                style_terminal(composer.term)
+            workspaces = set(getattr(window, 'workspaces', {}).values()) | {getattr(window, 'scratch', None)}
             for workspace in filter(None, workspaces):
                 for term in workspace.terminals():
                     style_terminal(term)
+                    chat = getattr(term.page, 'chat', None)
+                    if chat is not None and fonts:
+                        chat.redraw()  # Rows carry the font in their markup.
+                    elif chat is not None:
+                        chat.style_changed()
                 for editor in [*workspace.editors(), *workspace.note_pages()]:
                     editor.buffer.set_style_scheme(editor_scheme())
-                if workspace.notes_panel is not None:
-                    workspace.notes_panel.render()
+                    for name in ('code', 'code-block') if getattr(editor, 'preview_buffer', None) else ():
+                        editor.preview_buffer.get_tag_table().lookup(name).props.family = MONO_FONT.get_family()
+                for page in workspace.api_pages():
+                    page.restyle()
                 if workspace.explorer is not None:
-                    workspace.explorer.icons = {name: icon_surface(name, 16, window) for name in workspace.explorer.icons}
-                    workspace.explorer.refresh()
-                if workspace.sessions is not None:
-                    workspace.sessions.render()
+                    if fonts:
+                        workspace.explorer.icons = {name: icon_surface(name, 16, window) for name in workspace.explorer.icons}
+                        workspace.explorer.refresh()
+                    else:
+                        workspace.explorer.restyle(shift)
+                if fonts:  # The side lists have no colors of their own: only a font change needs them drawn again.
+                    for panel in (workspace.notes_panel, workspace.api_panel):
+                        if panel is not None:
+                            panel.render()
+        retone_icons()  # After the chats drew their rows again: the rows they replaced are gone, so their icons are not drawn twice.
 
     def do_activate(self):
         windows = self.get_windows()
@@ -10917,6 +20089,9 @@ class App(Gtk.Application):
         self.interface = interface_settings()
         read_appearance(self.interface)
         Gtk.Settings.get_default().set_property('gtk-application-prefer-dark-theme', not LIGHT)  # In-process dialogs match.
+        # GTK 3's overlay scrollbars can leave their 1s fade timer running after the list is freed; it then fires on freed
+        # memory and kills Nocturne (SIGSEGV in maybe_hide_indicator, twice in core dumps). Plain scrollbars have no timer.
+        Gtk.Settings.get_default().set_property('gtk-overlay-scrolling', False)
         self.provider = Gtk.CssProvider()
         self.provider.load_from_data(themed_css())
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), self.provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -10958,10 +20133,6 @@ def start_logging():
     threading.excepthook = lambda args: log('error', f'thread {args.thread.name if args.thread else "?"} failed\n' +
                                              ''.join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
 
-    def gtk_message(domain, level, message, _data):
-        severity = 'critical' if level & GLib.LogLevelFlags.LEVEL_CRITICAL else 'warning'
-        log(severity, f'{domain}: {message}')
-        GLib.log_default_handler(domain, level, message, None)
     for domain in ('Gtk', 'Gdk', 'GLib', 'GLib-GObject', 'GLib-GIO', 'Vte', 'GtkSourceView', 'Pango'):
         GLib.log_set_handler(domain, GLib.LogLevelFlags.LEVEL_WARNING | GLib.LogLevelFlags.LEVEL_CRITICAL, gtk_message, None)
 

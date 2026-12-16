@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nocturne</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header>
+    <div class="title">
+      <img src="icons/icon-32.png" alt="">
+      <span class="name">Nocturne</span>
+      <span id="status" class="status" title="Connecting…"></span>
+    </div>
+    <div class="picker">
+      <span id="dot" class="dot"></span>
+      <select id="tab" title="The Nocturne agent tab your messages go to"></select>
+    </div>
+  </header>
+  <main id="log" aria-live="polite"></main>
+  <div id="notice" class="notice" hidden></div>
+  <form id="composer">
+    <textarea id="prompt" rows="3" placeholder="Message the agent…"></textarea>
+    <div class="row">
+      <span class="hint">Enter sends · Shift+Enter new line</span>
+      <button id="send" type="submit" class="accent">Send</button>
+    </div>
+  </form>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

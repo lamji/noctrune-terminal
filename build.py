@@ -48,6 +48,24 @@ if args.install:
         subprocess.run([sys.executable, '-m', 'venv', str(runtime)], check=True)
     subprocess.run([str(runtime / 'bin/python'), '-m', 'pip', 'install', *n.AGENT_SDK_PACKAGES], check=True)
     subprocess.run([str(runtime / 'bin/python'), '-c', 'import openrouter_agent'], check=True)
+    # Keep the local neural speech engine and voice outside the application bundle.
+    speech = n.speech_home()
+    speech_python = speech / 'venv/bin/python'
+    if not speech_python.is_file():
+        subprocess.run([sys.executable, '-m', 'venv', str(speech / 'venv')], check=True)
+    subprocess.run([str(speech_python), '-m', 'pip', 'install', *n.SPEECH_PACKAGES], check=True)
+    voice = speech / 'voices' / f'{n.SPEECH_VOICE}.onnx'
+    if not (voice.is_file() and voice.with_suffix('.onnx.json').is_file()):
+        subprocess.run([str(speech_python), '-m', 'piper.download_voices',
+                        '--data-dir', str(voice.parent), n.SPEECH_VOICE], check=True)
+    # Browser debugging is optional at runtime, but install its pinned server when Node/npm is available.
+    npm = shutil.which('npm', path=n.shell_path())
+    if npm and shutil.which('node', path=n.shell_path()):
+        browser_dir = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'nocturne/chrome-devtools'
+        subprocess.run([npm, 'install', '--prefix', str(browser_dir), '--no-audit', '--no-fund', n.CHROME_MCP_PACKAGE],
+                       env=dict(os.environ, PATH=n.shell_path()), check=True)
+    else:
+        print('Chrome DevTools MCP unavailable: install Node.js and npm, then rerun build.py --install.')
     data = Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share')))
     destination = data / 'nocturne'
     destination.mkdir(parents=True, exist_ok=True)
@@ -55,6 +73,11 @@ if args.install:
         shutil.copy2(stage / name, destination / name)
     shutil.copytree(stage / 'assets', destination / 'assets', dirs_exist_ok=True)
     shutil.copytree(icons, data / 'icons/hicolor', dirs_exist_ok=True)
+    # The Chrome extension's chat panel reaches Nocturne through this helper; only that extension may start it.
+    bridge_host = destination / 'assets/chrome-extension/host/nocturne_bridge_host.py'
+    bridge_host.chmod(0o755)
+    for manifest in n.install_bridge_manifests(bridge_host):
+        print(f'Registered the Chrome extension helper: {manifest}')
     assert compileall.compile_file(str(destination / 'nocturne.py'), quiet=1)
     executable = Path.home() / '.local/bin/nocturne'
     executable.parent.mkdir(parents=True, exist_ok=True)
@@ -85,3 +108,4 @@ StartupWMClass=io.nocturne.Terminal
     print(f'Installed launcher: {desktop}')
     print(f'Launch: {executable}')
     print(f'Agent CLI: {agent_executable}')
+    print(f'Chrome extension: chrome://extensions → Developer mode → Load unpacked → {destination / "assets/chrome-extension"}')

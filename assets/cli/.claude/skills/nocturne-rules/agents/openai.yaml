@@ -1,0 +1,6 @@
+interface:
+  display_name: "Nocturne Rules"
+  short_description: "Add or remove project coding rules"
+  default_prompt: "Use $nocturne-rules to add this rule to .nocturne/rules."
+policy:
+  allow_implicit_invocation: false

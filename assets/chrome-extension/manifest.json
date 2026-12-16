@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Nocturne",
+  "description": "Chat with your Nocturne agent tabs from Chrome's side panel.",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA27lO8cqjtcIf6srqPeFRHuHGZv7hoKTrTJkDdtzylkLrjDhCTIPgDZwX3zWkLVmO+KqJWRjwdoPtHtafk/imjHKDCTLz9eK/TUb2nIddT3EbxyggQ75Vy/xoH8TPG+lqR/DSBmPW6iFpR6Fi5TqA2ZWqRU7L0k/MCWrRkoOGwB2FgTAvtvyY5Yr5g9owjUcsGWJF+6sDmaWmFD1YenwNIwhjyMdQvzeeHFEormTC5KD2v7fjayaJcp/I2XYGqvfbY0Kuqqy9kdDE0HdUZeHsVA5lq/FeizBpRH333Jy4uZOYwswBDdKrYF3CD0EHUiKYj4RbXlS5jcA6fYyMm63VdQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["sidePanel", "nativeMessaging", "storage"],
+  "background": {"service_worker": "background.js"},
+  "side_panel": {"default_path": "sidepanel.html"},
+  "action": {
+    "default_title": "Open the Nocturne chat",
+    "default_icon": {"16": "icons/icon-16.png", "32": "icons/icon-32.png"}
+  },
+  "icons": {"16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png"}
+}

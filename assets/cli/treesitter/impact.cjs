@@ -15,8 +15,11 @@ const DEFINITIONS = {
     abstract_class_declaration: 'class', method_definition: 'method', interface_declaration: 'type',
     type_alias_declaration: 'type', enum_declaration: 'type', variable_declarator: 'variable',
   },
-  go: { function_declaration: 'function', method_declaration: 'method', type_spec: 'type' },
-  rust: { function_item: 'function', struct_item: 'type', enum_item: 'type', trait_item: 'type', type_item: 'type' },
+  go: { function_declaration: 'function', method_declaration: 'method', type_spec: 'type', const_spec: 'variable', var_spec: 'variable' },
+  rust: {
+    function_item: 'function', struct_item: 'type', enum_item: 'type', trait_item: 'type', type_item: 'type', const_item: 'variable',
+    static_item: 'variable',
+  },
   java: {
     class_declaration: 'class', record_declaration: 'class', interface_declaration: 'type', enum_declaration: 'type',
     method_declaration: 'method', constructor_declaration: 'method',
@@ -112,6 +115,12 @@ function symbolsOf(root, family) {
       start = declaration.startPosition.row;
       end = declaration.endPosition.row;
     }
+    if (kind === 'variable' && family !== 'js') {
+      // Go `const` / `var` and Rust `const` / `static`: only package- or module-level ones are reachable from other files.
+      const holder = family === 'go' ? node.parent && node.parent.parent : node.parent;
+      if (!holder || !['source_file', 'declaration_list'].includes(holder.type)) return;
+      if (family === 'go' && node.parent) start = node.parent.namedChildCount > 1 ? start : node.parent.startPosition.row;
+    }
     if (family === 'python') {
       if (node.parent && node.parent.type === 'decorated_definition') start = node.parent.startPosition.row;
       parent = owner(node);
@@ -142,6 +151,28 @@ function symbolsOf(root, family) {
     }
     symbols.push({ name, kind, start, end: Math.max(end, start), exported, parent });
   });
+  if (family === 'python') {
+    // Module-level names (constants, tables, CSS), like the built-in parser: `A = 1`, `A: int = 1`, `A = B = 1`, `A, B = ..`.
+    // A name assigned more than once at the top is a script's working variable, not a constant.
+    const found = [];
+    for (let i = 0; i < root.namedChildCount; i++) {
+      const statement = root.namedChild(i);
+      if (statement.type !== 'expression_statement') continue;
+      for (let assignment = statement.namedChild(0); assignment && assignment.type === 'assignment';
+        assignment = assignment.childForFieldName('right')) {
+        const left = assignment.childForFieldName('left');
+        const names = !left ? [] : left.type === 'identifier' ? [left]
+          : ['pattern_list', 'tuple_pattern', 'list_pattern'].includes(left.type) ? left.namedChildren.filter((c) => c.type === 'identifier') : [];
+        for (const name of names) {
+          found.push({ name: name.text, kind: 'variable', start: statement.startPosition.row, end: statement.endPosition.row,
+            exported: !name.text.startsWith('_'), parent: null });
+        }
+      }
+    }
+    const counts = {};
+    for (const symbol of found) counts[symbol.name] = (counts[symbol.name] || 0) + 1;
+    symbols.push(...found.filter((symbol) => counts[symbol.name] === 1));
+  }
   return symbols.sort((a, b) => a.start - b.start);
 }
 

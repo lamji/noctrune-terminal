@@ -1,6 +1,6 @@
 interface:
   display_name: "Nocturne Init Feature"
-  short_description: "Trace a code flow and save the report"
-  default_prompt: "Use $nocturne-init-feature to trace this flow function-by-function from the trigger point, cite evidence, and save the report under .nocturne/reports."
+  short_description: "Trace a code flow; save a report and feature memory"
+  default_prompt: "Use $nocturne-init-feature to trace this flow from the trigger point, cite evidence, save the report under .nocturne/reports, and save a brief companion feature memory."
 policy:
   allow_implicit_invocation: false

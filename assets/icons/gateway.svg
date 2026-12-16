@@ -1,5 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="#bce9b6" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="1.5" y="6" width="4" height="4" rx="1"/>
-  <path d="M5.5 8h4m0 0V3h3m-3 5h3m-3 0v5h3"/>
-  <path d="M12.5 1.5h2v3h-2zm0 5h2v3h-2zm0 5h2v3h-2z"/>
+<svg
+  class="lucide lucide-globe"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="#d4d4d8"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="12" cy="12" r="10" />
+  <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+  <path d="M2 12h20" />
 </svg>
